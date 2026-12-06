@@ -66,7 +66,7 @@ func OllamaModels(ctx context.Context, base string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("ollama at %s unreachable (is `ollama serve` running?): %w", native, err)
 	}
@@ -111,7 +111,12 @@ func ListModelsFor(ctx context.Context, providerName string) ([]string, error) {
 // /api/chat for Ollama (reliable local tool calling), OpenAI-compatible
 // HTTP for everything else.
 func ResolveChatClient(providerName, model string) (Client, Provider, error) {
-	c, p, err := ResolveClient(providerName, model)
+	return ResolveChatClientWithBase(providerName, model, "")
+}
+
+// ResolveChatClientWithBase is ResolveChatClient with an endpoint override.
+func ResolveChatClientWithBase(providerName, model, baseOverride string) (Client, Provider, error) {
+	c, p, err := ResolveClientWithBase(providerName, model, baseOverride)
 	if err != nil {
 		return nil, p, err
 	}

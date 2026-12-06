@@ -31,6 +31,7 @@ import (
 	"github.com/KunjShah95/gif/internal/agent"
 	"github.com/KunjShah95/gif/internal/audio"
 	"github.com/KunjShah95/gif/internal/commands"
+	"github.com/KunjShah95/gif/internal/config"
 	"github.com/KunjShah95/gif/internal/guard"
 	"github.com/KunjShah95/gif/internal/heal"
 	"github.com/KunjShah95/gif/internal/llm"
@@ -41,7 +42,7 @@ import (
 	"github.com/KunjShah95/gif/internal/tui"
 )
 
-const version = "gif 0.7.0"
+const version = "gif 0.8.0"
 
 var stdinReader = bufio.NewReader(os.Stdin)
 
@@ -60,12 +61,18 @@ func main() {
 		err = cmdServeMCP(os.Args[2:])
 	case "restore":
 		err = cmdRestore(os.Args[2:])
+	case "sessions":
+		err = cmdSessions(os.Args[2:])
+	case "privacy":
+		err = cmdPrivacy(os.Args[2:])
 	case "providers":
 		err = cmdProviders(os.Args[2:])
 	case "models":
 		err = cmdModels(os.Args[2:])
 	case "doctor":
 		err = cmdDoctor(os.Args[2:])
+	case "auth":
+		err = cmdAuth(os.Args[2:])
 	case "index":
 		err = cmdIndex(os.Args[2:])
 	case "sleep":
@@ -99,13 +106,18 @@ Usage:
   gif run -task "..." [-workspace DIR] [-fake | -script script.json]
                      [-provider NAME -model NAME] [-tui] [-image pic.png ...]
                      [-speak] [-voice] [-checker "go test ./..."] [-mcp] [-approve] [-max-turns N]
+                     [-resume RUNID]  (gif.yaml in the workspace sets defaults)
   gif eval [-tasks DIR] [-mcp]
   gif serve-mcp [-workspace DIR]
   gif restore [-workspace DIR] -run RUNID -seq N
+  gif sessions [-workspace DIR] [-json]   list past runs (all local, resumable)
+  gif privacy [-workspace DIR]           show where data is stored and what leaves the device
   gif providers                     list LLM providers (OpenAI-compatible)
   gif models [-provider NAME]       list models from a provider (Ollama: local tags)
   gif doctor [-provider NAME -model ID -workspace DIR]
                                       diagnose provider connection/env (keys, model, server, voice, terminal)
+  gif auth <login|list|logout> [-provider NAME]
+                                      store/check/remove API keys (auth.json, 0600)
   gif run (no -task)                interactive REPL: type tasks, /help slash commands
   gif tts -text "..." [-out f.mp3] [-play]
   gif stt -file recording.wav       print transcript
@@ -233,11 +245,15 @@ func (l *listFlag) Set(v string) error {
 }
 
 // contextTokenBudget reads GIF_CONTEXT_TOKENS (default 100000, 0 = off).
-func contextTokenBudget() int {
+// fallback (e.g. gif.yaml context_tokens) is used when the env var is unset.
+func contextTokenBudget(fallback int) int {
 	if v := os.Getenv("GIF_CONTEXT_TOKENS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			return n
 		}
+	}
+	if fallback > 0 {
+		return fallback
 	}
 	return 100000
 }
@@ -259,7 +275,7 @@ func modelName(flagVal string) string {
 	return os.Getenv("GIF_LLM_MODEL")
 }
 
-func buildClient(provider, model string, fake bool, script string) (llm.Client, error) {
+func buildClient(provider, model string, fake bool, script, baseURL string) (llm.Client, error) {
 	switch {
 	case script != "":
 		return loadScript(script)
@@ -269,7 +285,7 @@ func buildClient(provider, model string, fake bool, script string) (llm.Client, 
 		if modelName(model) == "" {
 			return nil, fmt.Errorf("no model: pass -model, set GIF_LLM_MODEL, or use -fake (try: gif providers / gif models)")
 		}
-		cc, _, err := llm.ResolveChatClient(providerName(provider), modelName(model))
+		cc, _, err := llm.ResolveChatClientWithBase(providerName(provider), modelName(model), baseURL)
 		if err != nil {
 			return nil, err
 		}
@@ -381,6 +397,7 @@ type runConfig struct {
 	systemAppend     string
 	history          []llm.Message
 	maxContextTokens int
+	onDelta          func(turn int, text string) // stream fragments to the TUI
 }
 
 func runAgent(ctx context.Context, cfg runConfig, client llm.Client, task string) (agent.Result, error) {
@@ -415,6 +432,7 @@ func runAgent(ctx context.Context, cfg runConfig, client llm.Client, task string
 		SystemAppend:     cfg.systemAppend,
 		History:          cfg.history,
 		MaxContextTokens: cfg.maxContextTokens,
+		OnDelta:          cfg.onDelta,
 		Tool:             gated(cfg.runID, cfg.st, cfg.policy, cfg.root, cfg.prompt, execFn),
 		VerifyDetail:     verifierWithDetail(cfg.root, cfg.checker, cfg.st, cfg.runID),
 		CheckAfterTurns:  true,
@@ -451,12 +469,51 @@ func cmdRun(args []string) error {
 	planFlag := fs.Bool("plan", false, "plan-and-execute: planner splits task into steps, each run as a worker brief (not with -tui)")
 	speak := fs.Bool("speak", false, "speak the final answer aloud (TTS)")
 	voice := fs.Bool("voice", false, "dictate the task by microphone (STT) instead of typing")
+	resume := fs.String("resume", "", "resume a past run id (see gif sessions): loads its local transcript as history")
 	var imagePaths listFlag
 	fs.Var(&imagePaths, "image", "attach an image file (repeatable): png/jpg/gif/webp — also via TUI paste/drop")
 	_ = fs.Parse(args)
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 	root, err := absRoot(*ws)
 	if err != nil {
 		return err
+	}
+	prof, err := config.Load(root)
+	if err != nil {
+		return fmt.Errorf("gif.yaml: %w", err)
+	}
+	// Precedence: explicit flag > environment > gif.yaml > built-in default.
+	effProvider, effModel, effBase := *provider, *model, ""
+	if !set["provider"] && effProvider == "" && os.Getenv("GIF_PROVIDER") == "" {
+		effProvider = prof.Provider
+	}
+	if !set["model"] && effModel == "" && os.Getenv("GIF_LLM_MODEL") == "" {
+		effModel = prof.Model
+	}
+	if os.Getenv("GIF_LLM_BASE_URL") == "" {
+		effBase = prof.BaseURL
+	}
+	effChecker := *checker
+	if !set["checker"] && effChecker == "" {
+		effChecker = prof.Checker
+	}
+	effMaxTurns := *maxTurns
+	if !set["max-turns"] && prof.MaxTurns > 0 {
+		effMaxTurns = prof.MaxTurns
+	}
+	effApprove := *approve || (!set["approve"] && prof.Approve)
+	var resumeHistory []llm.Message
+	if *resume != "" {
+		h, prevTask, rerr := loadResume(root, *resume)
+		if rerr != nil {
+			return rerr
+		}
+		resumeHistory = h
+		if strings.TrimSpace(*task) == "" {
+			*task = "Continue the previous task: " + prevTask
+		}
+		fmt.Fprintf(os.Stderr, "resuming run %s (%d history messages)\n", *resume, len(h))
 	}
 	if *useTUI {
 		if fi, _ := os.Stdin.Stat(); fi == nil || (fi.Mode()&os.ModeCharDevice) == 0 {
@@ -470,9 +527,9 @@ func cmdRun(args []string) error {
 		cs := &commands.State{MCP: *useMCP, Speak: *speak}
 		// Flags and env win; otherwise reuse the last TUI session's choice.
 		if *provider != "" || os.Getenv("GIF_PROVIDER") != "" {
-			cs.Provider, cs.Model = providerName(*provider), modelName(*model)
+			cs.Provider, cs.Model = providerName(effProvider), modelName(effModel)
 		} else {
-			cs.Model = modelName(*model)
+			cs.Model = modelName(effModel)
 			tui.ApplyPrefs(cs)
 			if cs.Provider == "" {
 				cs.Provider = providerName("")
@@ -516,7 +573,7 @@ func cmdRun(args []string) error {
 		}
 	}
 	if strings.TrimSpace(*task) == "" && !*useTUI && !*voice {
-		return cmdRepl(root, *provider, *model, *fake, *script, *checker, *useMCP, *approve, *maxTurns, *speak, imagePaths)
+		return cmdRepl(root, effProvider, effModel, *fake, *script, effChecker, *useMCP, effApprove, effMaxTurns, *speak, imagePaths, effBase, prof.ContextTokens)
 	}
 	if strings.TrimSpace(*task) == "" && !*useTUI {
 		// -voice already filled the task above; reaching here means no
@@ -532,8 +589,11 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "gif run %s workspace=%s mcp=%v\n", runID, root, *useMCP)
-	client, err := buildClient(*provider, *model, *fake, *script)
+	fmt.Fprintf(os.Stderr, "gif run %s workspace=%s provider=%s model=%s mcp=%v\n", runID, root, providerName(effProvider), modelName(effModel), *useMCP)
+	if *resume != "" {
+		_ = st.Event(runID, "resume", map[string]any{"from": *resume})
+	}
+	client, err := buildClient(effProvider, effModel, *fake, *script, effBase)
 	if err != nil {
 		return err
 	}
@@ -543,16 +603,21 @@ func cmdRun(args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
+	systemAppend := heal.ContextText(root, *task)
+	if prof.SystemAppend != "" {
+		systemAppend = prof.SystemAppend + "\n\n" + systemAppend
+	}
 	cfg := runConfig{
 		root: root, st: st, runID: runID,
-		policy:           guard.Policy{Root: root, ApproveDestructive: *approve},
-		checker:          *checker,
+		policy:           guard.Policy{Root: root, ApproveDestructive: effApprove},
+		checker:          effChecker,
 		useMCP:           *useMCP,
-		maxTurns:         *maxTurns,
+		maxTurns:         effMaxTurns,
 		images:           images,
 		prompt:           !*useTUI,
-		systemAppend:     heal.ContextText(root, *task),
-		maxContextTokens: contextTokenBudget(),
+		systemAppend:     systemAppend,
+		history:          resumeHistory,
+		maxContextTokens: contextTokenBudget(prof.ContextTokens),
 	}
 	if *planFlag && *useTUI {
 		return fmt.Errorf("-plan is not supported with -tui yet (use REPL/plain mode)")
@@ -563,7 +628,7 @@ func cmdRun(args []string) error {
 		// Submit -> agent runs (events stream into the transcript above) ->
 		// Done -> focus returns to the prompt for the next task, with
 		// conversational history carried into each new run.
-		provInfo, modelInfo := providerName(*provider), modelName(*model)
+		provInfo, modelInfo := providerName(effProvider), modelName(effModel)
 		if *fake || *script != "" {
 			provInfo, modelInfo = "fake", "scripted"
 		}
@@ -571,7 +636,7 @@ func cmdRun(args []string) error {
 		var mu sync.Mutex
 		var lastRes agent.Result
 		ranAny := false
-		var history []llm.Message
+		history := append([]llm.Message{}, resumeHistory...)
 		submit := func(task string, imgPaths []string) {
 			runID2, serr := st.NewRun(task)
 			if serr != nil {
@@ -587,6 +652,12 @@ func cmdRun(args []string) error {
 			cfg2.runID = runID2
 			cfg2.images = imgs
 			cfg2.systemAppend = heal.ContextText(root, task)
+			if prof.SystemAppend != "" {
+				cfg2.systemAppend = prof.SystemAppend + "\n\n" + cfg2.systemAppend
+			}
+			cfg2.onDelta = func(turn int, text string) {
+				prog.Send(tui.FormatEvent("llm_delta", map[string]any{"turn": turn, "text": text}))
+			}
 			cfg2.history = append([]llm.Message{}, history...)
 			cfg2.eventHook = func(kind string, p map[string]any) {
 				prog.Send(tui.FormatEvent(kind, p))
@@ -626,7 +697,7 @@ func cmdRun(args []string) error {
 		defer func() { st.Tap = nil }()
 		cs := &commands.State{Provider: provInfo, Model: modelInfo, MCP: *useMCP, Speak: *speak,
 			Task: *task, Workspace: root, Files: workspaceFiles(root), Images: append([]string{}, imagePaths...)}
-		if *provider == "" && os.Getenv("GIF_PROVIDER") == "" {
+		if effProvider == "" {
 			tui.ApplyPrefs(cs)
 			if cs.Provider == "" {
 				cs.Provider = provInfo
@@ -867,16 +938,31 @@ func cmdModels(args []string) error {
 	name := providerName(*provider)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	models, err := llm.ListModelsFor(ctx, name)
+	infos, err := llm.ListModelInfos(ctx, name)
 	if err != nil {
 		return fmt.Errorf("%w (for ollama: start `ollama serve`, pull with `ollama pull <model>`; endpoint honours OLLAMA_HOST)", err)
 	}
 	p, _ := llm.Lookup(name)
-	fmt.Printf("%s (%s) models:\n", name, p.Label)
-	for i, m := range models {
-		fmt.Printf("  %2d. %s\n", i+1, m)
+	fmt.Printf("%s (%s): %d models (catalog metadata may be approximate)\n", name, p.Label, len(infos))
+	fmt.Printf("  %-38s %-8s %-7s %-7s %s\n", "MODEL", "CONTEXT", "TOOLS", "VISION", "COST $in/$out per 1M")
+	boolStr := func(b bool) string {
+		if b {
+			return "yes"
+		}
+		return "no"
 	}
-	if len(models) == 0 {
+	for _, m := range infos {
+		cost := "—"
+		if m.CostIn > 0 || m.CostOut > 0 {
+			cost = fmt.Sprintf("%.2f/%.2f", m.CostIn, m.CostOut)
+		}
+		extra := ""
+		if m.Reasoning {
+			extra = " reasoning"
+		}
+		fmt.Printf("  %-38s %-8s %-7s %-7s %s%s\n", m.ID, m.ContextStr(), boolStr(m.ToolCall), boolStr(m.Vision), cost, extra)
+	}
+	if len(infos) == 0 {
 		fmt.Println("  (none reported — for ollama run: ollama pull llama3.1)")
 	}
 	return nil
@@ -884,16 +970,16 @@ func cmdModels(args []string) error {
 
 // cmdRepl is the plain-terminal interactive loop: type a task to run it,
 // slash commands manage provider/model/images/voice for the session.
-func cmdRepl(root, provider, model string, fake bool, script, checker string, useMCP, approve bool, maxTurns int, speakFlag bool, initImages []string) error {
+func cmdRepl(root, provider, model string, fake bool, script, checker string, useMCP, approve bool, maxTurns int, speakFlag bool, initImages []string, baseURL string, ctxFallback int) error {
 	st, err := store.Open(root)
 	if err != nil {
 		return err
 	}
-	client, err := buildClient(provider, model, fake, script)
+	client, err := buildClient(provider, model, fake, script, baseURL)
 	if err != nil {
 		return err
 	}
-	state := &commands.State{Provider: providerName(provider), Model: modelName(model), MCP: useMCP, Speak: speakFlag, Images: append([]string{}, initImages...)}
+	state := &commands.State{Provider: providerName(provider), Model: modelName(model), MCP: useMCP, Speak: speakFlag, Workspace: root, Images: append([]string{}, initImages...)}
 	cb := commands.Callbacks{
 		Models: func() ([]string, error) {
 			return llm.ListModelsFor(context.Background(), state.Provider)
@@ -963,7 +1049,7 @@ func cmdRepl(root, provider, model string, fake bool, script, checker string, us
 			images:           images,
 			prompt:           true,
 			systemAppend:     heal.ContextText(root, state.Task),
-			maxContextTokens: contextTokenBudget(),
+			maxContextTokens: contextTokenBudget(ctxFallback),
 		}, client, state.Task)
 		cancel()
 		if err != nil {
@@ -1074,7 +1160,7 @@ func cmdServeA2A(args []string) error {
 	if err != nil {
 		return err
 	}
-	client, err := buildClient(*provider, *model, *fake, *script)
+	client, err := buildClient(*provider, *model, *fake, *script, "")
 	if err != nil {
 		return err
 	}
@@ -1144,9 +1230,13 @@ func cmdDelegate(args []string) error {
 }
 
 func cmdProviders(args []string) error {
-	fmt.Printf("%-12s %-20s %-8s %-28s %s\n", "PROVIDER", "LABEL", "REGION", "KEY ENV", "NOTES")
+	fmt.Printf("%-12s %-20s %-18s %-30s %s\n", "PROVIDER", "LABEL", "REGION", "KEY ENV", "NOTES")
 	for _, p := range llm.Providers {
-		fmt.Printf("%-12s %-20s %-8s %-28s %s\n", p.Name, p.Label, p.Region, strings.Join(p.KeyEnvs, "/"), p.Notes)
+		keys := strings.Join(p.KeyEnvs, "/")
+		if keys == "" {
+			keys = "(none)"
+		}
+		fmt.Printf("%-12s %-20s %-18s %-30s %s\n", p.Name, p.Label, p.Region, keys, p.Notes)
 	}
 	fmt.Println("\nSelect with -provider NAME -model NAME, or GIF_PROVIDER/GIF_LLM_MODEL env.")
 	fmt.Println("Any other OpenAI-compatible endpoint: GIF_LLM_BASE_URL + GIF_LLM_MODEL.")

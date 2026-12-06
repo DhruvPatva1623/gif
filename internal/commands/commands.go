@@ -1,8 +1,8 @@
 // Package commands implements GIF's slash-command system (OpenCode/OpenTUI
 // command-palette pattern): /help /provider /providers /model /models
-// /attach /image /speak /tts /voice /tools /status /clear /run /exit.
-// One registry drives the TUI compose screen, the Ctrl+P palette, and the
-// plain-terminal REPL, so behaviour is identical everywhere.
+// /attach /image /speak /tts /voice /tools /status /clear /plan /sessions
+// /run /exit. One registry drives the TUI compose screen, the Ctrl+P palette,
+// and the plain-terminal REPL, so behaviour is identical everywhere.
 package commands
 
 import (
@@ -28,6 +28,7 @@ type State struct {
 	Workspace string   // absolute workspace root
 	Files     []string // workspace-relative file paths for @-mention completion
 	Lessons   int      // sleep-consolidation lessons available
+	Plan      bool     // plan-and-execute mode for submitted tasks
 }
 
 // Callbacks supply context-specific effects. Nil callbacks fall back to
@@ -63,6 +64,8 @@ var All = []Command{
 	{"tools", "list coding tools", "/tools"},
 	{"status", "show session configuration", "/status"},
 	{"clear", "clear the transcript/output area", "/clear"},
+	{"plan", "toggle plan-and-execute mode", "/plan [on|off]"},
+	{"sessions", "list past runs, or reopen a transcript", "/sessions [run-id]"},
 	{"run", "run the agent now with a task", "/run <task...>"},
 	{"exit", "quit", "/exit"},
 }
@@ -229,6 +232,22 @@ func Execute(ctx context.Context, st *State, cb Callbacks, line string) (Result,
 			cb.Clear()
 		}
 		return Result{Output: ""}, nil
+	case "plan":
+		switch args {
+		case "on":
+			st.Plan = true
+		case "off":
+			st.Plan = false
+		default:
+			st.Plan = !st.Plan
+		}
+		state := "off"
+		if st.Plan {
+			state = "on"
+		}
+		return Result{Output: fmt.Sprintf("plan mode %s (applies to the next task)", state)}, nil
+	case "sessions":
+		return Result{Output: listSessions(st.Workspace, args)}, nil
 	case "run":
 		if args == "" {
 			args = st.Task

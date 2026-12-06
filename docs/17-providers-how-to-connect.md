@@ -32,12 +32,24 @@ Persistent across terminals (Windows **User** environment):
 | `openai` | `OPENAI_API_KEY` | `gpt-5-mini` class (check list) | USA |
 | `anthropic` | `ANTHROPIC_API_KEY` | check list | USA (compat endpoint) |
 | `google` | `GEMINI_API_KEY` | `gemini-…` (check list) | USA (OpenAI-compat endpoint) |
-| `xai` | `XAI_API_KEY` | `grok-…` (check list) | USA Grok |
+| `xai` | `XAI_API_KEY` | `grok-…` (check list) | USA Grok (`api.x.ai`) |
 | `groq` | `GROQ_API_KEY` | check list | USA, very fast |
+| `together` | `TOGETHER_API_KEY` | check list | USA open-model hosting |
+| `fireworks` | `FIREWORKS_API_KEY` | check list | USA open-model hosting |
+| `cerebras` | `CEREBRAS_API_KEY` | check list | USA ultra-fast inference |
+| `perplexity` | `PERPLEXITY_API_KEY` | `sonar…` | USA, search-grounded |
+| `cohere` | `COHERE_API_KEY` | `command-…` | Compatibility API |
+| `github` | `GITHUB_TOKEN` | check list | GitHub Models (many vendors) |
+| `huggingface` | `HF_TOKEN` | check list | Inference router |
+| `azure` | `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT` | your **deployment** name | USA/global; endpoint gets `/openai/v1`, key sent as `api-key` |
 | `mistral` | `MISTRAL_API_KEY` | `codestral-latest` class | France/EU |
 | `sarvam` | `SARVAM_API_KEY` | check list | India |
 | `openrouter` | `OPENROUTER_API_KEY` | `deepseek/deepseek-chat` (vendor/model format) | One key → hundreds of models |
 | `ollama` | *(none)* | your local tag, e.g. `qwen3.5-coder:latest` | Local, free (see §2) |
+| `lmstudio` | *(none)* | local model id | Local, no key |
+| `vllm` | *(none)* | served model id | Local/self-hosted, no key |
+| `llamacpp` | *(none)* | served model id | Local `llama-server`, no key |
+| `litellm` | `LITELLM_API_KEY` (optional) | proxy model id | Local gateway to any model |
 | `custom` | any | any | needs `GIF_LLM_BASE_URL` |
 
 Model **names rotate monthly** — never guess: `gif models -provider <name>`
@@ -55,6 +67,19 @@ gif run -tui -provider ollama -model qwen3.5-coder:latest
 Non-default host: `$env:OLLAMA_HOST = "192.168.1.50:11434"` (host, host:port, or URL all accepted).
 **Never pick embedding models** (`bge-m3`, `nomic-embed-text`) for chat — they
 cannot call tools; `gif doctor` flags them as FAIL.
+
+### Azure OpenAI
+
+```powershell
+$env:AZURE_OPENAI_ENDPOINT = "https://<your-resource>.openai.azure.com"
+$env:AZURE_OPENAI_API_KEY  = "<key>"
+gif models -provider azure
+gif run -provider azure -model <deployment-name> -task "..."
+```
+
+The endpoint is expanded to `…/openai/v1` and the key is sent in the
+`api-key` header (not `Authorization: Bearer`). `-model` is the **deployment
+name**, not the underlying model id.
 
 ## 3. Alternatives to env vars per run
 

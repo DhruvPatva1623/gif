@@ -65,6 +65,8 @@ export WebM/PNG, or copy the generated agent prompt/SKILL.md. Run
 | 20 | [docs/20-roadmap-improvements.md](docs/20-roadmap-improvements.md) | 0.7.0 hardening batch + prioritized roadmap (approvals UI, streaming, git checkpoints, full eval suite…) |
 | 21 | [docs/21-install-and-run.md](docs/21-install-and-run.md) | Install & run: release binary / `go install` / from source, first-run checklist, config env, updates |
 | 22 | [docs/22-motionlaunch.md](docs/22-motionlaunch.md) | MotionLaunch launch-video platform (modeled on motionvideo.xyz): gallery, templates, studio, skill/MCP — in `launchvideo/` |
+| 23 | [docs/23-local-data-and-privacy.md](docs/23-local-data-and-privacy.md) | Where data lives (all local), what leaves the device, sessions/resume, `gif.yaml` profiles |
+| 24 | [docs/24-multi-provider.md](docs/24-multi-provider.md) | Multi-provider at OpenCode grade: 28-provider registry, auth store (`gif auth`), model catalog (context/caps/cost), key precedence |
 
 ## Repo layout (target — see 04-lld.md §2)
 
@@ -77,6 +79,7 @@ internal/
   a2a/                 Agent Card + delegation (lite)
   tools/               native coding tools (behind the same interface as MCP)
   context/             memory, compaction, scratchpad files
+  config/              gif.yaml per-repository profiles
   rag/                 indexer, retriever, code graph
   guard/               policy engine, sandbox, approvals, secret redaction
   heal/                checkpointing, retry policy, sleep-time consolidation
@@ -122,10 +125,15 @@ docs/                  this documentation set
   multi-task sessions with conversation history), replacing compose→run programs
 - [x] **gif 0.6.1:** `edit_file` surgical-edit tool (native + MCP, checkpointed);
   live-verified Liquid LFM3-1.7B head-to-head vs OpenCode on demo-fixadd (docs/19)
+- [x] **gif 0.8.0:** multi-provider upgrade — 28-provider registry (incl. Azure/GitHub/HF/local servers), `gif auth` key store, model catalog with context/capabilities/pricing in `gif models`, doctor key-source detection (docs/24)
 - [x] **gif 0.7.0:** hardening batch — `-tui` idle-start fix, symlink-safe sandbox,
   transcript secret redaction, transient LLM retry, empty-response guard, context
   compaction (`GIF_CONTEXT_TOKENS`), recorder cleanup, no-checker warning, RAG cap;
   remaining roadmap in docs/20
+- [x] **post-0.7.0 batch (unreleased):** provider registry expanded (Azure/Together/
+  Fireworks/Cerebras/Perplexity/Cohere/GitHub Models/Hugging Face/vLLM/llama.cpp/
+  LiteLLM + xAI host fix), SSE streaming into the TUI transcript, `gif sessions`
+  + `gif run -resume`, optional `gif.yaml` repo profiles, `gif privacy` (docs/23)
 - [ ] Phases 2–7 (healing L2/L4 experiments, RAG, supervisor/A2A-lite, sleep cycle,
   full ablations) — see docs/10-roadmap-risks-timeline.md
 
@@ -153,6 +161,8 @@ gif run -tui -provider ollama -model qwen3.5-coder:latest # type task -> Enter -
 go build ./... && go vet ./... && go test ./...
 gif eval -tasks evals/tasks        # demo-fixadd PASS (add -mcp for MCP subprocess)
 gif providers                      # provider registry (US/China/EU/India/local)
+gif sessions                       # past runs in this workspace (resume with -resume)
+gif privacy                        # where data lives + what leaves the device
 ```
 
 ## Verify the skeleton

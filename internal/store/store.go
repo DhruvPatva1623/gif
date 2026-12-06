@@ -5,12 +5,14 @@
 package store
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 )
@@ -53,6 +55,93 @@ func (s *Store) NewRun(task string) (string, error) {
 }
 
 func (s *Store) RunDir(runID string) string { return filepath.Join(s.Root, runID) }
+
+// RunInfo is one row of `gif sessions`.
+type RunInfo struct {
+	ID        string `json:"id"`
+	Task      string `json:"task"`
+	StartedAt string `json:"started_at"`
+	Status    string `json:"status"`
+	Turns     int    `json:"turns"`
+}
+
+// ListRuns scans <ws>/.gif/runs and returns runs newest first.
+func (s *Store) ListRuns() ([]RunInfo, error) {
+	entries, err := os.ReadDir(s.Root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []RunInfo
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		info := RunInfo{ID: e.Name()}
+		if data, err := os.ReadFile(filepath.Join(s.Root, e.Name(), "meta.json")); err == nil {
+			var meta struct {
+				Task      string `json:"task"`
+				StartedAt string `json:"started_at"`
+			}
+			_ = json.Unmarshal(data, &meta)
+			info.Task, info.StartedAt = meta.Task, meta.StartedAt
+		}
+		info.Status = "unfinished"
+		if evs, err := s.ReadEvents(e.Name()); err == nil {
+			for _, ev := range evs {
+				if ev.Kind == "finished" {
+					info.Status, _ = ev.Payload["status"].(string)
+					if n, ok := ev.Payload["turns"].(float64); ok {
+						info.Turns = int(n)
+					}
+					if info.Status == "" {
+						info.Status = "done"
+					}
+				}
+			}
+		}
+		out = append(out, info)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].StartedAt == out[j].StartedAt {
+			return out[i].ID > out[j].ID
+		}
+		return out[i].StartedAt > out[j].StartedAt
+	})
+	return out, nil
+}
+
+// Event is one decoded transcript line.
+type Event struct {
+	Kind    string         `json:"kind"`
+	Payload map[string]any `json:"payload"`
+}
+
+// ReadEvents decodes events.jsonl for a run (oldest first). It returns nil
+// for a run with no transcript yet.
+func (s *Store) ReadEvents(runID string) ([]Event, error) {
+	f, err := os.Open(filepath.Join(s.RunDir(runID), "events.jsonl"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	var out []Event
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	for sc.Scan() {
+		var ev Event
+		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
+			continue // skip a torn final line
+		}
+		out = append(out, ev)
+	}
+	return out, sc.Err()
+}
 
 func (s *Store) CheckpointDir(runID string, seq int) string {
 	return filepath.Join(s.RunDir(runID), "checkpoints", fmt.Sprintf("%03d", seq))

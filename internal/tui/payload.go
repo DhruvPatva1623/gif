@@ -37,6 +37,9 @@ func FormatEvent(kind string, p map[string]any) EventMsg {
 		if tools := stringsJoin(p["tool_calls"]); tools != "" {
 			ev.Text += "\n" + fg(theme.Muted).Render("⚙ "+tools)
 		}
+	case "llm_delta":
+		ev.Delta = true
+		ev.Text = fmt.Sprint(p["text"])
 	case "tool":
 		formatTool(&ev, p)
 	case "checker":

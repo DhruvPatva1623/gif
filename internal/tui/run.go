@@ -52,6 +52,7 @@ type EventMsg struct {
 	File       string   // file written by write_file (changed-files panels)
 	TokensIn   int
 	TokensOut  int
+	Delta      bool // a streamed fragment: update the previous entry, don't append
 }
 
 // DoneMsg ends the run (status done|partial|error). The screen stays open
@@ -121,6 +122,7 @@ type Model struct {
 	planSteps    []string
 	planCurrent  int
 	changedFiles []string
+	stream       string // accumulated text of the in-flight streamed reply
 	// Persistent session prompt (session_prompt.go)
 	prompt      textarea.Model
 	submitFn    func(task string, images []string)
@@ -378,6 +380,17 @@ func (m *Model) onEvent(ev EventMsg) {
 	if ev.Turn > m.turns {
 		m.turns = ev.Turn
 	}
+	// Streamed fragment: extend the in-flight reply in place.
+	if ev.Delta {
+		if ev.Turn > m.shownTurn {
+			m.shownTurn = ev.Turn
+			turn, maxT := ev.Turn, m.maxTurns
+			m.transcript.AppendRender(func(w int) string { return turnDivider(turn, maxT, w) })
+		}
+		m.stream += ev.Text
+		m.transcript.UpdateLast(fg(theme.Text).Render(m.stream))
+		return
+	}
 	m.tokensIn += ev.TokensIn
 	m.tokensOut += ev.TokensOut
 	switch ev.Kind {
@@ -407,6 +420,14 @@ func (m *Model) onEvent(ev EventMsg) {
 		m.shownTurn = ev.Turn
 		turn, maxT := ev.Turn, m.maxTurns
 		m.transcript.AppendRender(func(w int) string { return turnDivider(turn, maxT, w) })
+	}
+	// The final llm event closes a streamed reply: replace the live entry
+	// with the authoritative text instead of appending a duplicate.
+	if ev.Kind == "llm" && m.stream != "" {
+		m.stream = ""
+		m.transcript.UpdateLast(colorizeDiff(ev.Text))
+		Logf(LevelDebug, "%s %s", ev.Kind, ansi.Strip(firstLine(ev.Text)))
+		return
 	}
 	if ev.Text != "" {
 		m.transcript.Append(colorizeDiff(ev.Text))

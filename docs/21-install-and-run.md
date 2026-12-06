@@ -78,13 +78,19 @@ gif run -tui -provider ollama -model qwen3.5-coder:latest
 Plain-terminal equivalents (no TUI): `gif run -task "…"`, or `gif run` alone
 for the REPL (`/help`, `/provider`, `/model`, `/attach`, `/run`, `/exit`).
 
-## 4. Configuration (environment only — no config file needed)
+## 4. Configuration (environment by default, optional `gif.yaml`)
+
+Environment variables always work. An optional `gif.yaml` in the repo root
+can set per-repository defaults instead of retyping flags (see
+`gif.yaml.example` and docs/23). Precedence:
+**explicit flag > environment variable > gif.yaml > built-in default**.
 
 | Variable | Purpose |
 |----------|---------|
 | `GIF_PROVIDER`, `GIF_LLM_MODEL` | Default provider/model (`gif providers` lists all) |
 | `GIF_LLM_API_KEY`, `GIF_LLM_BASE_URL` | Universal key / custom OpenAI-compatible endpoint override |
 | `<PROVIDER>_API_KEY` | Per-provider keys — table in docs/17 |
+| `AZURE_OPENAI_ENDPOINT` | Azure OpenAI resource endpoint (with `AZURE_OPENAI_API_KEY`) |
 | `OLLAMA_HOST` | Ollama address override (`host`, `host:port`, or URL) |
 | `GIF_CONTEXT_TOKENS` | Compaction budget (default 100000, `0` = off) |
 | `GIF_TTS_PROVIDER/MODEL/VOICE`, `GIF_STT_PROVIDER/MODEL`, `GIF_AUDIO_LANG` | Voice setup (docs/14) |

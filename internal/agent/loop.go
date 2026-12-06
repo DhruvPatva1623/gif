@@ -55,6 +55,10 @@ type Options struct {
 	SystemAppend     string        // e.g. sleep-consolidation lessons context
 	History          []llm.Message // prior session turns (user/assistant), oldest first
 	MaxContextTokens int           // >0: compact middle history beyond this estimate (0 = off)
+	// OnDelta, when set, streams content fragments from providers that
+	// implement llm.StreamingClient (TUI transcript). Display only: the
+	// final llm event is what gets recorded.
+	OnDelta func(turn int, text string)
 }
 
 func (o Options) emit(kind string, p map[string]any) {
@@ -96,7 +100,7 @@ func RunWithOptions(ctx context.Context, client llm.Client, task string, budget 
 	emptyStreak := 0
 	blocked := map[string]int{} // call-hash -> last turn it stays blocked
 	for turn := 1; turn <= budget.MaxTurns; turn++ {
-		resp, err := completeWithRetry(ctx, client, llm.Request{System: system, Messages: msgs, Tools: opts.Tools}, opts)
+		resp, err := completeWithRetry(ctx, client, llm.Request{System: system, Messages: msgs, Tools: opts.Tools}, opts, turn)
 		if err != nil {
 			opts.emit("llm_error", map[string]any{"turn": turn, "error": err.Error()})
 			return Result{Status: StatusPartial, Turns: turn, Note: fmt.Sprintf("llm error at turn %d: %v", turn, err)}, nil
@@ -189,10 +193,22 @@ func RunWithOptions(ctx context.Context, client llm.Client, task string, budget 
 // completeWithRetry retries transient LLM failures (429/5xx/timeout/network)
 // with short backoff in the harness — no model turns are spent on infra
 // errors (healing L0, doc 06). Non-transient errors return immediately.
-func completeWithRetry(ctx context.Context, client llm.Client, req llm.Request, opts Options) (llm.Response, error) {
+func completeWithRetry(ctx context.Context, client llm.Client, req llm.Request, opts Options, turn int) (llm.Response, error) {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		resp, err := client.Complete(ctx, req)
+		var resp llm.Response
+		var err error
+		// Stream only the first attempt: a retry after a partial stream would
+		// duplicate text in the transcript, so retries use the plain call.
+		if attempt == 0 && opts.OnDelta != nil {
+			if sc, ok := client.(llm.StreamingClient); ok {
+				resp, err = sc.CompleteStream(ctx, req, func(s string) { opts.OnDelta(turn, s) })
+			} else {
+				resp, err = client.Complete(ctx, req)
+			}
+		} else {
+			resp, err = client.Complete(ctx, req)
+		}
 		if err == nil {
 			return resp, nil
 		}

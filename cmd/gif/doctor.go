@@ -76,22 +76,11 @@ func cmdDoctor(args []string) error {
 	} else {
 		pass("provider", fmt.Sprintf("%s (%s, %s)", p.Name, p.Label, p.Region))
 		if p.KeyNeeded {
-			keySet := false
-			var setVia string
-			for _, e := range p.KeyEnvs {
-				if os.Getenv(e) != "" {
-					keySet, setVia = true, e
-					break
-				}
-			}
-			switch {
-			case keySet:
-				pass("api key", "found via "+setVia+" (value hidden)")
-			case os.Getenv("GIF_LLM_API_KEY") != "":
-				pass("api key", "found via GIF_LLM_API_KEY (value hidden)")
-			default:
-				fail("api key", "no key found (checked "+strings.Join(p.KeyEnvs, ", ")+", GIF_LLM_API_KEY)",
-					"set it in PowerShell: $env:"+p.KeyEnvs[0]+"=\"<your key>\"  (then reopen terminal or set User env; see docs/17)")
+			if src := llm.KeySource(p); src != "" {
+				pass("api key", "found via "+src+" (value hidden)")
+			} else {
+				fail("api key", "no key found (checked "+strings.Join(p.KeyEnvs, ", ")+", GIF_LLM_API_KEY, auth store)",
+					"set env $env:"+p.KeyEnvs[0]+"=\"<your key>\" or run: gif auth login -provider "+p.Name+"  (see docs/17, docs/24)")
 			}
 		} else {
 			pass("api key", "not required for "+p.Name)
@@ -133,7 +122,7 @@ func cmdDoctor(args []string) error {
 					warn("model", "no -model/GIF_LLM_MODEL set", "pass -model <tag> from the list above")
 				}
 			}
-		} else if p.KeyNeeded && (os.Getenv("GIF_LLM_API_KEY") != "" || anyEnvSet(p.KeyEnvs)) {
+		} else if p.KeyNeeded && llm.KeySource(p) != "" {
 			models, err := llm.ListModelsFor(ctx, pname)
 			if err != nil {
 				warn("endpoint", "model list failed: "+err.Error(), "check key validity, network, and GIF_LLM_BASE_URL override")

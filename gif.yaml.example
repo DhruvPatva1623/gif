@@ -1,0 +1,22 @@
+# Optional per-repository defaults for GIF.
+# Copy to gif.yaml in your repo root. Precedence:
+#   explicit flag > environment variable > gif.yaml > built-in default
+# API keys are NOT allowed here; keep them in environment variables.
+
+provider: ollama
+model: qwen3.5-coder:latest
+
+# Optional OpenAI-compatible endpoint override (e.g. a local gateway).
+# base_url: http://localhost:4000/v1
+
+# Verified stop condition (default: go test ./... when go.mod exists).
+checker: go test ./...
+
+max_turns: 30
+context_tokens: 120000
+
+# Auto-approve destructive-pattern commands (still audited + checkpointed).
+approve: false
+
+# Extra system guidance appended to every run in this repo.
+system_append: Keep changes small and run the tests before finishing.

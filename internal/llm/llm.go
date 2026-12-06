@@ -60,3 +60,10 @@ type Response struct {
 type Client interface {
 	Complete(ctx context.Context, req Request) (Response, error)
 }
+
+// StreamingClient is optionally implemented by clients that can deliver
+// content fragments as they arrive (SSE). onDelta is called for each text
+// fragment; the returned Response is the complete turn.
+type StreamingClient interface {
+	CompleteStream(ctx context.Context, req Request, onDelta func(string)) (Response, error)
+}

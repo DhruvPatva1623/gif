@@ -100,6 +100,17 @@ func (s *ScrollBox) Append(text string) { s.push(sbItem{text: text}) }
 // AppendRender adds an entry re-rendered whenever the width changes.
 func (s *ScrollBox) AppendRender(fn func(w int) string) { s.push(sbItem{render: fn}) }
 
+// UpdateLast replaces the newest entry in place (streaming replies update one
+// transcript entry per delta instead of appending a new one per token).
+func (s *ScrollBox) UpdateLast(text string) {
+	if len(s.items) == 0 {
+		s.push(sbItem{text: text})
+		return
+	}
+	s.items[len(s.items)-1] = sbItem{text: text}
+	s.rebuild()
+}
+
 func (s *ScrollBox) Clear() {
 	s.items, s.rows, s.offset = nil, nil, 0
 	s.pinned = s.Sticky

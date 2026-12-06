@@ -14,17 +14,30 @@
 | Silent fallback to model-claim stops | Warning when no `-checker` and no `go.mod` | stderr warning at run start |
 | Unbounded code indexing | 20k-file safety cap in RAG build | `index` command stats (skipped count) |
 
+## Landed after 0.7.0 (provider + local-data batch)
+
+| Issue | What landed | Verification |
+|-------|-------------|--------------|
+| #2 streaming LLM responses | `CompleteStream` (SSE) in the HTTP client, `StreamingClient` seam, agent `OnDelta`, TUI updates one transcript entry per fragment | `internal/llm/http_test.go`, `internal/tui/stream_test.go` |
+| #3 session resume | `gif sessions` (table/JSON), `gif run -resume <id>` rebuilds history from the local transcript; works in plain and `-tui` modes | `internal/store` tests + manual |
+| #9 `gif.yaml` profiles | `internal/config` reads provider/model/base_url/checker/max_turns/context_tokens/approve/system_append with flag > env > file precedence | `internal/config` tests |
+| Provider connectivity | Registry expanded (Azure, Together, Fireworks, Cerebras, Perplexity, Cohere, GitHub Models, Hugging Face, vLLM, llama.cpp, LiteLLM), Azure `api-key` auth + endpoint env, fixed xAI host (`api.x.ai`) | `internal/llm/providers_test.go` |
+| Local-only data | `gif privacy` command, docs/23; all state remains under `<ws>/.gif` + user config dir | manual / docs |
+
+Still open from the list below: the in-TUI `/sessions` picker, interactive
+approval overlay, git-based checkpoints, full T01–T20 ablations.
+
 ## P1 — next (highest user impact)
 
 1. **Interactive approvals in the TUI** — policy `Ask` currently denies in
    TUI mode; needs an approval overlay (y/n) wired through a channel from
    the gated tool wrapper to the Bubble Tea model. *Why:* destructive-but-
    legitimate commands (installs, deletes) are impossible in TUI today.
-2. **Streaming LLM responses** — token streaming into the transcript
-   (OpenAI SSE / Ollama stream) instead of turn-at-a-time blocks;
-   *why:* perceived latency on local models is the top UX gap vs OpenCode.
-3. **Session resume in TUI** — list past runs (`/sessions`), reopen a
-   transcript, resume-from-checkpoint inside the session screen.
+2. **Streaming LLM responses** — ✅ done for OpenAI-compatible providers
+   (SSE into the TUI transcript). Ollama's native client still returns whole
+   turns; wire its stream next.
+3. **Session resume in TUI** — ✅ CLI `gif sessions` + `-resume` (plain and
+   TUI). Remaining: a `/sessions` picker inside the session screen.
 4. **Git-based checkpoints** — replaces full-tree copies (faster, handles
    large repos, integrates with `gif restore` UI).
 5. **Full T01–T20 suite + ablations** — remaining golden tasks as real
@@ -37,7 +50,7 @@
 - Embeddings retrieval (local `bge-m3` via Ollama) hybrid with symbol index
 - MCP HTTP/streamable transport + A2A streaming/push notifications
 - LSP context (gopls definitions/references) feeding `code_context`
-- Config profiles (`gif.yaml`: provider/model/checker/budgets per repo)
+- Config profiles (`gif.yaml`) — ✅ done (docs/23)
 - Skills/plugin slots (OpenCode `packages/plugin` pattern) for custom tools
 - Worktree isolation for parallel delegated agents; packaging (installers,
   signed binaries)
