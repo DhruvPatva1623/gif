@@ -46,7 +46,7 @@ func TestPlanModeIsPassedToSubmit(t *testing.T) {
 	submitted := 0
 	m := NewRunWithInfo(func() {}, "ollama", "qwen", "")
 	m.EnableSessionPrompt(&commands.State{Provider: "ollama", Model: "qwen", Plan: true}, nil, nil,
-		func(_ string, _ []string, plan bool) { submitted++; gotPlan = plan })
+		func(_ string, _ []string, plan bool) { submitted++; gotPlan = plan }, nil)
 	out, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	m = out.(Model)
 	m = typeText(m, "plan this")

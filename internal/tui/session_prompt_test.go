@@ -21,7 +21,7 @@ func TestSessionPromptPersistsAndSubmitsTwice(t *testing.T) {
 	var submitted []string
 	m := NewRunWithInfo(func() {}, "ollama", "qwen3.5-coder:latest", "")
 	m.EnableSessionPrompt(&commands.State{Provider: "ollama", Model: "qwen3.5-coder:latest"}, nil, nil,
-		func(task string, _ []string, _ bool) { submitted = append(submitted, task) })
+		func(task string, _ []string, _ bool) { submitted = append(submitted, task) }, nil)
 	out, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	m = out.(Model)
 	if !strings.Contains(m.View(), "Task") {
@@ -68,7 +68,7 @@ func TestProgramSessionPromptPersistent(t *testing.T) {
 	var submitted []string
 	m := NewRunWithInfo(func() {}, "ollama", "qwen", "")
 	m.EnableSessionPrompt(&commands.State{Provider: "ollama", Model: "qwen"}, nil, nil,
-		func(task string, _ []string, _ bool) { submitted = append(submitted, task) })
+		func(task string, _ []string, _ bool) { submitted = append(submitted, task) }, nil)
 	msgs := append([]tea.Msg{tea.WindowSizeMsg{Width: 120, Height: 40}}, typeRunes("fix it")...)
 	msgs = append(msgs, key(tea.KeyEnter))
 	msgs = append(msgs, DoneMsg{Status: "done", Turns: 1, Final: "ok"})
@@ -89,7 +89,7 @@ func TestSessionPromptSlashStatus(t *testing.T) {
 	called := false
 	m := NewRunWithInfo(func() {}, "ollama", "qwen", "")
 	m.EnableSessionPrompt(&commands.State{Provider: "ollama", Model: "qwen"}, nil, nil,
-		func(string, []string, bool) { called = true })
+		func(string, []string, bool) { called = true }, nil)
 	out, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	m = out.(Model)
 	m = typeText(m, "/status")
