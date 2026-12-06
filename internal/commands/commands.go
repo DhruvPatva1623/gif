@@ -1,0 +1,258 @@
+// Package commands implements GIF's slash-command system (OpenCode/OpenTUI
+// command-palette pattern): /help /provider /providers /model /models
+// /attach /image /speak /tts /voice /tools /status /clear /run /exit.
+// One registry drives the TUI compose screen, the Ctrl+P palette, and the
+// plain-terminal REPL, so behaviour is identical everywhere.
+package commands
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"gif/internal/llm"
+)
+
+// State is the mutable session configuration slash commands operate on.
+type State struct {
+	Provider string
+	Model    string
+	Task     string
+	Images   []string
+	Speak    bool
+	MCP      bool
+	BaseURL  string // display only (resolved provider endpoint)
+	// Session display context for the TUI sidebar (OpenCode-style panels).
+	Workspace string   // absolute workspace root
+	Files     []string // workspace-relative file paths for @-mention completion
+	Lessons   int      // sleep-consolidation lessons available
+}
+
+// Callbacks supply context-specific effects. Nil callbacks fall back to
+// built-in defaults (provider/table listing, file checks) or a clear
+// "not configured here" message — never a panic.
+type Callbacks struct {
+	Attach    func(path string) error
+	Speak     func(text string) error
+	Dictate   func() (string, error)
+	Providers func() string
+	Models    func() ([]string, error)
+	Tools     func() string
+	Clear     func()
+}
+
+type Command struct {
+	Name  string
+	Desc  string
+	Usage string
+}
+
+var All = []Command{
+	{"help", "list slash commands", "/help"},
+	{"provider", "show/set LLM provider", "/provider [name]"},
+	{"providers", "list providers (US/China/EU/India/local)", "/providers"},
+	{"model", "show/set model", "/model [name]"},
+	{"models", "list models available from the current provider", "/models"},
+	{"attach", "attach an image file (vision)", "/attach <path.png>"},
+	{"image", "alias of attach", "/image <path>"},
+	{"speak", "speak text aloud (TTS)", "/speak [text]"},
+	{"tts", "alias of speak", "/tts [text]"},
+	{"voice", "dictate the task by microphone (STT)", "/voice"},
+	{"tools", "list coding tools", "/tools"},
+	{"status", "show session configuration", "/status"},
+	{"clear", "clear the transcript/output area", "/clear"},
+	{"run", "run the agent now with a task", "/run <task...>"},
+	{"exit", "quit", "/exit"},
+}
+
+type Result struct {
+	Output string
+	Quit   bool
+	Action string // "", "run", "pick_providers", "pick_commands"
+}
+
+func Names() []string {
+	var out []string
+	for _, c := range All {
+		out = append(out, c.Name)
+	}
+	return out
+}
+
+// Parse splits "/name args…" into name/args. ok=false for non-commands.
+func Parse(line string) (name, args string, ok bool) {
+	s := strings.TrimSpace(line)
+	if !strings.HasPrefix(s, "/") {
+		return "", "", false
+	}
+	s = strings.TrimPrefix(s, "/")
+	name, rest, _ := strings.Cut(s, " ")
+	return strings.ToLower(strings.TrimSpace(name)), strings.TrimSpace(rest), true
+}
+
+func helpText() string {
+	var b strings.Builder
+	b.WriteString("Slash commands:\n")
+	for _, c := range All {
+		fmt.Fprintf(&b, "  /%-10s %-52s %s\n", c.Name, c.Desc, c.Usage)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func providersText() string {
+	var b strings.Builder
+	for _, p := range llm.Providers {
+		fmt.Fprintf(&b, "  %-12s %-22s %-18s %s\n", p.Name, p.Label, p.Region, p.Notes)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func toolsText() string {
+	return "tools: list_dir, read_file, write_file, search, run_tests, run_command, git_status, git_diff (native + MCP)"
+}
+
+func isImageFile(p string) bool {
+	switch strings.ToLower(filepath.Ext(p)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp":
+	default:
+		return false
+	}
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
+}
+
+// Execute runs one slash-command line against state.
+func Execute(ctx context.Context, st *State, cb Callbacks, line string) (Result, error) {
+	name, args, ok := Parse(line)
+	if !ok {
+		return Result{}, fmt.Errorf("not a slash command: %q", line)
+	}
+	switch name {
+	case "help":
+		return Result{Output: helpText()}, nil
+	case "exit", "quit", "q":
+		return Result{Output: "bye", Quit: true}, nil
+	case "provider":
+		if args == "" {
+			return Result{Output: fmt.Sprintf("provider: %s (try /providers, or /provider <name>)", st.Provider), Action: "pick_providers"}, nil
+		}
+		p, found := llm.Lookup(args)
+		if !found {
+			return Result{Output: fmt.Sprintf("unknown provider %q — /providers lists them", args)}, nil
+		}
+		st.Provider = p.Name
+		st.BaseURL = p.BaseURL
+		return Result{Output: fmt.Sprintf("provider set: %s (%s, %s)", p.Name, p.Label, p.Region)}, nil
+	case "providers":
+		if cb.Providers != nil {
+			return Result{Output: cb.Providers()}, nil
+		}
+		return Result{Output: providersText()}, nil
+	case "model":
+		if args == "" {
+			return Result{Output: fmt.Sprintf("model: %s (provider %s) — set with /model <name>", orNone(st.Model), st.Provider)}, nil
+		}
+		st.Model = args
+		return Result{Output: fmt.Sprintf("model set: %s (provider %s)", st.Model, st.Provider)}, nil
+	case "models":
+		if cb.Models == nil {
+			return Result{Output: "model listing not wired in this context"}, nil
+		}
+		models, err := cb.Models()
+		if err != nil {
+			return Result{Output: "models error: " + err.Error()}, nil
+		}
+		if len(models) == 0 {
+			return Result{Output: fmt.Sprintf("no models reported by provider %s (is it running? try `gif models -provider %s`)", st.Provider, st.Provider)}, nil
+		}
+		var b strings.Builder
+		for i, m := range models {
+			fmt.Fprintf(&b, "  %2d. %s\n", i+1, m)
+		}
+		return Result{Output: strings.TrimRight(b.String(), "\n")}, nil
+	case "attach", "image":
+		if args == "" {
+			return Result{Output: "usage: /attach <path.png|jpg|gif|webp>"}, nil
+		}
+		if cb.Attach != nil {
+			if err := cb.Attach(args); err != nil {
+				return Result{Output: "attach error: " + err.Error()}, nil
+			}
+		} else {
+			if !isImageFile(args) {
+				return Result{Output: fmt.Sprintf("not an existing image file: %s", args)}, nil
+			}
+			st.Images = append(st.Images, args)
+		}
+		return Result{Output: fmt.Sprintf("🖼 attached: %s (%d total)", args, len(st.Images))}, nil
+	case "speak", "tts":
+		text := args
+		if text == "" {
+			text = st.Task
+		}
+		if text == "" {
+			return Result{Output: "nothing to speak: /speak <text> or set a task first"}, nil
+		}
+		if cb.Speak == nil {
+			return Result{Output: "TTS not configured in this context (set GIF_TTS_PROVIDER + key)"}, nil
+		}
+		if err := cb.Speak(text); err != nil {
+			return Result{Output: "tts error: " + err.Error()}, nil
+		}
+		return Result{Output: "🔊 spoken"}, nil
+	case "voice", "dictate":
+		if cb.Dictate == nil {
+			return Result{Output: "dictation not available here (in the TUI press Ctrl+R)"}, nil
+		}
+		text, err := cb.Dictate()
+		if err != nil {
+			return Result{Output: "voice error: " + err.Error()}, nil
+		}
+		if strings.TrimSpace(st.Task) == "" {
+			st.Task = text
+		} else {
+			st.Task += " " + text
+		}
+		return Result{Output: "🎙 dictated: " + text}, nil
+	case "tools":
+		if cb.Tools != nil {
+			return Result{Output: cb.Tools()}, nil
+		}
+		return Result{Output: toolsText()}, nil
+	case "status":
+		return Result{Output: fmt.Sprintf("provider=%s model=%s mcp=%v speak=%v images=%d task=%q",
+			st.Provider, orNone(st.Model), st.MCP, st.Speak, len(st.Images), truncate(st.Task, 80))}, nil
+	case "clear":
+		if cb.Clear != nil {
+			cb.Clear()
+		}
+		return Result{Output: ""}, nil
+	case "run":
+		if args == "" {
+			args = st.Task
+		}
+		if strings.TrimSpace(args) == "" {
+			return Result{Output: "usage: /run <task...> (or just type the task)"}, nil
+		}
+		st.Task = args
+		return Result{Output: "running: " + args, Action: "run"}, nil
+	default:
+		return Result{Output: fmt.Sprintf("unknown command /%s — try /help", name)}, nil
+	}
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "(unset)"
+	}
+	return s
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
+}

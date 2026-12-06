@@ -1,0 +1,78 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"gif/internal/llm"
+)
+
+func call(t *testing.T, r Registry, name, args string) string {
+	t.Helper()
+	out, err := r.Call(context.Background(), llm.ToolCall{Name: name, Args: json.RawMessage(args)})
+	if err != nil {
+		t.Fatalf("%s: %v (out=%s)", name, err, out)
+	}
+	return out
+}
+
+func TestWriteReadSearch(t *testing.T) {
+	r := Registry{Root: t.TempDir()}
+	call(t, r, "write_file", `{"path":"sub/hello.txt","content":"hello gif\nsecond line"}`)
+	if got := call(t, r, "read_file", `{"path":"sub/hello.txt"}`); !strings.Contains(got, "hello gif") {
+		t.Fatalf("read got %q", got)
+	}
+	if got := call(t, r, "search", `{"query":"second"}`); !strings.Contains(got, "hello.txt:2") {
+		t.Fatalf("search got %q", got)
+	}
+	if got := call(t, r, "list_dir", `{"path":"."}`); !strings.Contains(got, "sub/") {
+		t.Fatalf("list got %q", got)
+	}
+}
+
+func TestEditFile(t *testing.T) {
+	r := NewRegistry(t.TempDir())
+	call(t, r, "write_file", `{"path":"a.go","content":"x := 1\ny := 1\n"}`)
+	got := call(t, r, "edit_file", `{"path":"a.go","old":"x := 1","new":"x := 2"}`) // unique: ok
+	if !strings.Contains(got, "1 replacement") {
+		t.Fatalf("edit result: %q", got)
+	}
+	if body := call(t, r, "read_file", `{"path":"a.go"}`); !strings.Contains(body, "x := 2") || !strings.Contains(body, "y := 1") {
+		t.Fatalf("after edit:\n%s", body)
+	}
+	// Ambiguous old string (":=" occurs twice) without replace_all must error.
+	if _, err := r.Call(context.Background(), llm.ToolCall{Name: "edit_file",
+		Args: json.RawMessage(`{"path":"a.go","old":":=","new":"="}`)}); err == nil {
+		t.Fatal("expected ambiguity error")
+	}
+	// Missing old string must error.
+	if _, err := r.Call(context.Background(), llm.ToolCall{Name: "edit_file",
+		Args: json.RawMessage(`{"path":"a.go","old":"nope","new":"x"}`)}); err == nil {
+		t.Fatal("expected not-found error")
+	}
+	// replace_all works.
+	call(t, r, "edit_file", `{"path":"a.go","old":":=","new":"=","replace_all":true}`)
+	if body := call(t, r, "read_file", `{"path":"a.go"}`); strings.Contains(body, ":=") || !strings.Contains(body, "x = 2") {
+		t.Fatalf("replace_all result wrong:\n%s", body)
+	}
+}
+
+func TestCodeContext(t *testing.T) {
+	r := NewRegistry(t.TempDir())
+	call(t, r, "write_file", `{"path":"calc.go","content":"package x\nfunc Add(a, b int) int { return a + b }\n"}`)
+	got := call(t, r, "code_context", `{"query":"Add sum function"}`)
+	if !strings.Contains(got, "calc.go") || !strings.Contains(got, "func Add") {
+		t.Fatalf("code_context got:\n%s", got)
+	}
+}
+
+func TestEscapeRejected(t *testing.T) {
+	r := Registry{Root: t.TempDir()}
+	if _, err := r.Call(context.Background(), llm.ToolCall{
+		Name: "write_file", Args: json.RawMessage(`{"path":"../evil.txt","content":"x"}`),
+	}); err == nil {
+		t.Fatal("want escape error")
+	}
+}

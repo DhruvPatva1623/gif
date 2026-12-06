@@ -1,0 +1,138 @@
+# GIF
+
+**GIF (Go Intelligent Fixer): Design and Evaluation of a Self-Healing, MCP-Native Multi-Agent Coding System in Go**
+
+> Naming: one-word codename in the Gemini/Jules/AlphaCode style. **GIF = Go
+> Intelligent Fixer** (pronounced “jiff”) — Go-based, and a *fixer*: healing,
+> checkpoint-rollback, and sleep-time consolidation are the product. This
+> replaces the former working title “RelayOps” (the `C:\RELAYOPS` folder name
+> is a legacy path only; the project, binary `gif`, and Go module are “gif”).
+
+A final-year project that builds a coding agent **from scratch in Go** — no Python
+LangChain wrapper — implementing, in prioritised depth:
+
+MCP (Model Context Protocol) · A2A (Agent2Agent, lite) · multi-agent orchestration ·
+context engineering · guardrails & Responsible AI (RAI) · ReAct / plan-execute /
+reflection patterns · RAG / GraphRAG-lite · evaluations & observability ·
+self-healing ( incl. a *sleep-time consolidation* cycle) · self-improvement
+(scaffold-level) · efficiency (token/cost/latency budgets).
+
+> **One-line pitch for your supervisor:** *How can we build coding agents that are
+> reliable, safer, and cheaper — by implementing the agent loop, tool protocol,
+> recovery, and evaluation harness ourselves in Go, and measuring what actually helps?*
+
+---
+
+## Read in this order
+
+| # | Doc | What it answers |
+|---|-----|-----------------|
+| 1 | [docs/01-ideation-and-proposal.md](docs/01-ideation-and-proposal.md) | Title, problem, objectives, scope in/out, novelty, why Go |
+| 2 | [docs/02-requirements-srs.md](docs/02-requirements-srs.md) | Functional / non-functional requirements, use cases |
+| 3 | [docs/03-hld.md](docs/03-hld.md) | High-level architecture, containers, protocols, tech choices |
+| 4 | [docs/04-lld.md](docs/04-lld.md) | Low-level design: packages, Go interfaces, state machines, schemas |
+| 5 | [docs/05-agent-loop-and-patterns.md](docs/05-agent-loop-and-patterns.md) | ReAct loop, stop conditions, context engineering, orchestration patterns |
+| 6 | [docs/06-self-healing-improving-efficiency.md](docs/06-self-healing-improving-efficiency.md) | Retries, checkpoints, sleep-time healing, lessons memory, efficiency levers |
+| 7 | [docs/07-rai-guardrails-security.md](docs/07-rai-guardrails-security.md) | Sandbox, permissions, prompt-injection defence, audit, HITL |
+| 8 | [docs/08-rag-and-graphrag.md](docs/08-rag-and-graphrag.md) | Codebase index, retrieval, GraphRAG-lite |
+| 9 | [docs/09-evaluation-and-observability.md](docs/09-evaluation-and-observability.md) | Golden tasks, metrics, ablations, tracing |
+| 10 | [docs/10-roadmap-risks-timeline.md](docs/10-roadmap-risks-timeline.md) | Phased build plan, milestones, risks, fallback scopes A/B/C |
+| 11 | [docs/11-golden-tasks.md](docs/11-golden-tasks.md) | The evaluation task suite (v1) |
+| 12 | [docs/12-landscape-positioning.md](docs/12-landscape-positioning.md) | 2026 landscape (Freebuff, Claude Code, OpenCode, Codex, Command Code, China/US/EU models) & where GIF stands |
+| 13 | [docs/13-terminal-agents-survey.md](docs/13-terminal-agents-survey.md) | Terminal agents checked on this machine + GitHub (OpenCode, Crush, Codex, Gemini/Qwen CLI, Aider, Goose…) |
+| 14 | [docs/14-providers-voice-vision.md](docs/14-providers-voice-vision.md) | Multi-provider registry (OpenRouter/Gemini/Grok/Mistral/China/Sarvam…), TTS/STT voice, image attach, Bubble Tea TUI |
+| 15 | [docs/15-opentui-slash-ollama.md](docs/15-opentui-slash-ollama.md) | OpenTUI patterns mapped to GIF's TUI, slash commands (REPL/TUI/palette), Ollama support |
+| 16 | [docs/16-rag-sleep-a2a-plan.md](docs/16-rag-sleep-a2a-plan.md) | RAG-lite `code_context`, sleep lessons, plan-and-execute (`-plan`), A2A-lite (`serve-a2a`/`delegate`) |
+| 17 | [docs/17-providers-how-to-connect.md](docs/17-providers-how-to-connect.md) | Step-by-step provider connection (env keys per provider, Ollama, custom endpoints, troubleshooting) + `gif doctor` |
+| 18 | [docs/18-opencode-ui-inspirations.md](docs/18-opencode-ui-inspirations.md) | OpenCode GitHub TUI anatomy (packages/tui) → GIF equivalents: tabs, sidebar TODO/FILES, prompt autocomplete/history, dialogs→pickers, theme |
+| 19 | [docs/19-liquid-model-tests.md](docs/19-liquid-model-tests.md) | Live head-to-head: GIF vs OpenCode with Liquid LFM3-1.7B on demo-fixadd; `edit_file` adoption |
+| 20 | [docs/20-roadmap-improvements.md](docs/20-roadmap-improvements.md) | 0.7.0 hardening batch + prioritized roadmap (approvals UI, streaming, git checkpoints, full eval suite…) |
+
+## Repo layout (target — see 04-lld.md §2)
+
+```
+cmd/GIF/          CLI entrypoint (run agent, serve MCP, eval, sleep-cycle)
+internal/
+  agent/               loop, patterns (ReAct/plan-execute/reflect), orchestration
+  llm/                 provider clients + fake LLM for offline tests
+  mcp/                 MCP client + coding-tools MCP server
+  a2a/                 Agent Card + delegation (lite)
+  tools/               native coding tools (behind the same interface as MCP)
+  context/             memory, compaction, scratchpad files
+  rag/                 indexer, retriever, code graph
+  guard/               policy engine, sandbox, approvals, secret redaction
+  heal/                checkpointing, retry policy, sleep-time consolidation
+  eval/                golden-task runner, metrics, ablation flags
+  obs/                 structured logging, tracing, run store
+  store/               SQLite persistence (runs, traces, lessons)
+evals/tasks/           golden coding tasks with verifiable checks
+docs/                  this documentation set
+```
+
+## Status
+
+- [x] Ideation, proposal, SRS, HLD, LLD, roadmap (this docs set)
+- [x] Walking skeleton: interfaces + fake-LLM loop that compiles (`go build ./...`)
+- [x] **Phase 1 EOD release (gif 0.1.0):** working agent — ReAct loop with budgets +
+  verifiable stop, policy-gated native tools, checkpoint/restore, JSONL run
+  transcripts/audit, OpenAI-compatible real-LLM client + scripted FakeLLM,
+  MCP stdio client+server, `eval` harness passing `demo-fixadd` (native **and** MCP)
+- [x] **gif 0.2.0:** multi-provider registry (OpenAI/OpenRouter/Claude/Gemini/Grok/
+  Groq/Mistral-France/DeepSeek/Qwen/GLM/Kimi/Sarvam-India/local — `gif providers`),
+  Bubble Tea TUI (`-tui`, OpenCode/Crush stack: compose + live run screens),
+  voice in/out (`-voice` dictation STT, `-speak`/Ctrl+T TTS; OpenAI-compat or
+  Sarvam), vision attach (`-image`, TUI drop/paste/Ctrl+V, `:attach`)
+- [x] **gif 0.3.0:** OpenTUI-pattern TUI (flex sidebar, sticky ScrollBox, Textarea,
+  Select pickers, diff coloring, Ctrl+P palette), slash commands everywhere
+  (`/help /provider /model /models /attach /speak /voice /run /exit`… in TUI,
+  palette, and plain `gif run` REPL), Ollama-first-class (`gif models`, native
+  `/api/tags`, `OLLAMA_HOST`, `/v1` chat — verified live)
+- [x] **gif 0.4.0:** RAG-lite `code_context` tool + `gif index`, sleep-time
+  consolidation (`gif sleep` → lessons injected into future runs), plan-and-execute
+  (`gif run -plan`), A2A-lite (`gif serve-a2a` / `gif delegate` / `gif a2a-card`),
+  checker-output feedback + loop-block escalation + verify-after-turn (all
+  live-verified against local Ollama models)
+- [x] **gif 0.4.1:** `gif doctor` connection/environment diagnostics (key presence,
+  endpoint+model verification, embedding-model guard, stale-binary, ffmpeg, TTY,
+  workspace/checker) + docs/17 provider connection guide
+- [x] **gif 0.5.0:** OpenCode-style TUI refinement — Transcript/Changes/Session tabs,
+  ScrollBox follow/paused, search (`/`, ctrl+f), debug console (`` ` ``), prompt
+  autocomplete + history + model picker, welcome logo, toasts, Session sidebar with
+  TODO (plan steps) + FILES (changed files) panels (docs/18)
+- [x] **gif 0.6.0:** persistent session prompt — the Task box stays docked in the
+  run screen across submits (queue-while-running, focus returns after Done,
+  multi-task sessions with conversation history), replacing compose→run programs
+- [x] **gif 0.6.1:** `edit_file` surgical-edit tool (native + MCP, checkpointed);
+  live-verified Liquid LFM3-1.7B head-to-head vs OpenCode on demo-fixadd (docs/19)
+- [x] **gif 0.7.0:** hardening batch — `-tui` idle-start fix, symlink-safe sandbox,
+  transcript secret redaction, transient LLM retry, empty-response guard, context
+  compaction (`GIF_CONTEXT_TOKENS`), recorder cleanup, no-checker warning, RAG cap;
+  remaining roadmap in docs/20
+- [ ] Phases 2–7 (healing L2/L4 experiments, RAG, supervisor/A2A-lite, sleep cycle,
+  full ablations) — see docs/10-roadmap-risks-timeline.md
+
+### EOD release quick start (gif 0.2.0)
+
+```powershell
+go build ./...
+go test ./...                                    # unit + end-to-end harness test
+go run ./cmd/gif eval -tasks evals/tasks         # demo-fixadd PASS (native tools)
+go run ./cmd/gif eval -tasks evals/tasks -mcp    # same task via MCP subprocess
+go run ./cmd/gif providers                       # provider registry (US/China/EU/India/local)
+# Real model — any OpenAI-compatible provider (DeepSeek/Qwen/GLM/Mistral/Gemini/Grok/OpenRouter...):
+$env:DEEPSEEK_API_KEY="..."; go run ./cmd/gif run -provider deepseek -model deepseek-chat -task "Fix the failing tests"
+# TUI (Bubble Tea): compose screen — type / Ctrl+R dictate / Ctrl+T hear it / drop or :attach images
+go run ./cmd/gif run -tui -provider deepseek -model deepseek-chat   # speak the answer: add -speak
+```
+
+## Verify the skeleton
+
+```powershell
+go build ./...
+go vet ./...
+go test ./...
+```
+
+Requires Go ≥ 1.24.2 (Bubble Tea deps). No API key needed for tests/evals —
+they run against a deterministic fake LLM so CI is free and offline.
+Real runs: `gif providers`, then `-provider NAME -model NAME` or env vars.

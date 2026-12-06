@@ -1,0 +1,1233 @@
+// GIF (Go Intelligent Fixer) CLI — Phase 1 end-of-day release.
+//
+// Subcommands:
+//
+//	run        run the agent on a workspace task (fake, scripted, or real LLM)
+//	eval       run golden tasks under evals/tasks (verifiable pass/fail)
+//	serve-mcp  serve coding tools over MCP stdio (newline JSON-RPC)
+//	restore    roll a workspace back to a checkpoint snapshot
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"gif/internal/a2a"
+	"gif/internal/agent"
+	"gif/internal/audio"
+	"gif/internal/commands"
+	"gif/internal/guard"
+	"gif/internal/heal"
+	"gif/internal/llm"
+	"gif/internal/mcp"
+	"gif/internal/rag"
+	"gif/internal/store"
+	"gif/internal/tools"
+	"gif/internal/tui"
+)
+
+const version = "gif 0.7.0"
+
+var stdinReader = bufio.NewReader(os.Stdin)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		return
+	}
+	var err error
+	switch os.Args[1] {
+	case "run":
+		err = cmdRun(os.Args[2:])
+	case "eval":
+		err = cmdEval(os.Args[2:])
+	case "serve-mcp":
+		err = cmdServeMCP(os.Args[2:])
+	case "restore":
+		err = cmdRestore(os.Args[2:])
+	case "providers":
+		err = cmdProviders(os.Args[2:])
+	case "models":
+		err = cmdModels(os.Args[2:])
+	case "doctor":
+		err = cmdDoctor(os.Args[2:])
+	case "index":
+		err = cmdIndex(os.Args[2:])
+	case "sleep":
+		err = cmdSleep(os.Args[2:])
+	case "a2a-card":
+		err = cmdA2ACard(os.Args[2:])
+	case "serve-a2a":
+		err = cmdServeA2A(os.Args[2:])
+	case "delegate":
+		err = cmdDelegate(os.Args[2:])
+	case "tts":
+		err = cmdTTS(os.Args[2:])
+	case "stt":
+		err = cmdSTT(os.Args[2:])
+	case "version", "--version":
+		fmt.Println(version)
+	default:
+		usage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Printf(`GIF %s — Go Intelligent Fixer (self-healing coding agent)
+
+Usage:
+  gif run -task "..." [-workspace DIR] [-fake | -script script.json]
+                     [-provider NAME -model NAME] [-tui] [-image pic.png ...]
+                     [-speak] [-voice] [-checker "go test ./..."] [-mcp] [-approve] [-max-turns N]
+  gif eval [-tasks DIR] [-mcp]
+  gif serve-mcp [-workspace DIR]
+  gif restore [-workspace DIR] -run RUNID -seq N
+  gif providers                     list LLM providers (OpenAI-compatible)
+  gif models [-provider NAME]       list models from a provider (Ollama: local tags)
+  gif doctor [-provider NAME -model ID -workspace DIR]
+                                      diagnose provider connection/env (keys, model, server, voice, terminal)
+  gif run (no -task)                interactive REPL: type tasks, /help slash commands
+  gif tts -text "..." [-out f.mp3] [-play]
+  gif stt -file recording.wav       print transcript
+  gif index [-query "..."]          build code index (+context pack)
+  gif sleep                         sleep-time consolidation -> lessons.json
+  gif a2a-card                      print this agent's A2A Agent Card
+  gif serve-a2a [-port N]           serve GIF as an A2A agent (HTTP)
+  gif delegate -url URL -task "..." delegate a task to an A2A agent
+  gif run -plan -task "..."         plan-and-execute multi-step run
+
+LLM env: GIF_PROVIDER, GIF_LLM_MODEL, GIF_LLM_BASE_URL, GIF_LLM_API_KEY,
+         or provider keys (OPENAI_API_KEY, DEEPSEEK_API_KEY, MISTRAL_API_KEY,
+         GEMINI_API_KEY, XAI_API_KEY, OPENROUTER_API_KEY, SARVAM_API_KEY, ...)
+Voice env: GIF_TTS_PROVIDER, GIF_STT_PROVIDER, GIF_TTS_MODEL, GIF_STT_MODEL, GIF_AUDIO_LANG
+`, version)
+}
+
+func absRoot(ws string) (string, error) {
+	abs, err := filepath.Abs(ws)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(abs), nil
+}
+
+// gated wraps raw tool execution with policy + audit + checkpoint + one
+// retry for non-mutating failures (healing L0/L1/L3 wiring, doc 06).
+func gated(runID string, st *store.Store, pol guard.Policy, root string, prompt bool, exec agent.ToolFunc) agent.ToolFunc {
+	seq := 0
+	return func(ctx context.Context, call llm.ToolCall) (string, error) {
+		dec, reason := pol.Check(call.Name, call.Args)
+		_ = st.Audit(runID, call.Name, dec.String(), reason+" args="+truncate(string(call.Args), 200))
+		_ = st.Event(runID, "policy", map[string]any{"tool": call.Name, "decision": dec.String(), "reason": reason})
+		if dec == guard.Deny {
+			return fmt.Sprintf("policy denied (%s): %s. Choose a different approach.", call.Name, reason), nil
+		}
+		if dec == guard.Ask {
+			if !prompt {
+				return "policy: needs approval but prompts are disabled (TUI/non-interactive). Re-run with -approve if intended.", nil
+			}
+			fmt.Fprintf(os.Stderr, "\n[policy] %s: %s\n  args: %s\n  approve? [y/N] ", call.Name, reason, truncate(string(call.Args), 300))
+			line, _ := stdinReader.ReadString('\n')
+			if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "y") {
+				return "policy: human denied this action. Choose a different approach.", nil
+			}
+		}
+		if tools.Mutating(call.Name) {
+			seq++
+			dest := st.CheckpointDir(runID, seq)
+			if err := heal.Snapshot(root, dest); err != nil {
+				return "", fmt.Errorf("checkpoint failed: %w", err)
+			}
+			_ = st.Event(runID, "heal", map[string]any{"action": "checkpoint", "seq": seq, "tool": call.Name})
+		}
+		out, err := exec(ctx, call)
+		if err != nil && !tools.Mutating(call.Name) {
+			_ = st.Event(runID, "heal", map[string]any{"action": "retry_once", "tool": call.Name, "error": err.Error()})
+			if out2, err2 := exec(ctx, call); err2 == nil {
+				out, err = out2, nil
+			}
+		}
+		return out, err
+	}
+}
+
+func verifier(root, checker string, st *store.Store, runID string) agent.Verify {
+	if checker == "" {
+		if _, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
+			checker = "go test ./..."
+		} else {
+			return func(context.Context) bool { return true } // no checker: model-claim stop (documented)
+		}
+	}
+	return func(ctx context.Context) bool {
+		_, err := tools.RunShell(ctx, root, checker, 120*time.Second)
+		pass := err == nil
+		if st != nil && runID != "" {
+			_ = st.Event(runID, "checker", map[string]any{"command": checker, "pass": pass})
+		}
+		return pass
+	}
+}
+
+// verifierWithDetail is verifier plus checker output for model recovery.
+func verifierWithDetail(root, checker string, st *store.Store, runID string) func(context.Context) (bool, string) {
+	if checker == "" {
+		if _, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
+			checker = "go test ./..."
+		} else {
+			return func(context.Context) (bool, string) { return true, "" }
+		}
+	}
+	return func(ctx context.Context) (bool, string) {
+		out, err := tools.RunShell(ctx, root, checker, 120*time.Second)
+		pass := err == nil
+		if st != nil && runID != "" {
+			_ = st.Event(runID, "checker", map[string]any{"command": checker, "pass": pass, "output": truncate(out, 2000)})
+		}
+		return pass, out
+	}
+}
+
+func loadScript(path string) (*llm.Fake, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var script []llm.Response
+	if err := json.Unmarshal(data, &script); err != nil {
+		return nil, fmt.Errorf("script: %w", err)
+	}
+	if len(script) == 0 {
+		return nil, fmt.Errorf("script: empty")
+	}
+	return &llm.Fake{Script: script}, nil
+}
+
+// listFlag collects repeatable string flags (-image a.png -image b.png).
+type listFlag []string
+
+func (l *listFlag) String() string { return strings.Join(*l, ",") }
+func (l *listFlag) Set(v string) error {
+	*l = append(*l, v)
+	return nil
+}
+
+// contextTokenBudget reads GIF_CONTEXT_TOKENS (default 100000, 0 = off).
+func contextTokenBudget() int {
+	if v := os.Getenv("GIF_CONTEXT_TOKENS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return 100000
+}
+
+func providerName(flagVal string) string {
+	if flagVal != "" {
+		return flagVal
+	}
+	if e := os.Getenv("GIF_PROVIDER"); e != "" {
+		return e
+	}
+	return "openai"
+}
+
+func modelName(flagVal string) string {
+	if flagVal != "" {
+		return flagVal
+	}
+	return os.Getenv("GIF_LLM_MODEL")
+}
+
+func buildClient(provider, model string, fake bool, script string) (llm.Client, error) {
+	switch {
+	case script != "":
+		return loadScript(script)
+	case fake:
+		return &llm.Fake{Script: []llm.Response{{Text: "fake run complete"}}}, nil
+	default:
+		if modelName(model) == "" {
+			return nil, fmt.Errorf("no model: pass -model, set GIF_LLM_MODEL, or use -fake (try: gif providers / gif models)")
+		}
+		cc, _, err := llm.ResolveChatClient(providerName(provider), modelName(model))
+		if err != nil {
+			return nil, err
+		}
+		return cc, nil
+	}
+}
+
+// workspaceFiles lists workspace-relative files (depth ≤3, cap 300) for
+// the session sidebar / @-mention completion.
+func workspaceFiles(root string) []string {
+	var out []string
+	skip := map[string]bool{".git": true, ".gif": true, "vendor": true, "node_modules": true}
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil || len(out) >= 300 {
+			return nil
+		}
+		rel, _ := filepath.Rel(root, path)
+		depth := len(strings.Split(rel, string(filepath.Separator)))
+		if info.IsDir() {
+			if skip[info.Name()] || depth > 3 {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if depth <= 3 {
+			out = append(out, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	return out
+}
+
+// loadImages reads image files into llm.Image values (base64) for vision.
+func loadImages(paths []string) ([]llm.Image, error) {
+	var out []llm.Image
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("image %s: %w", p, err)
+		}
+		mt := map[string]string{
+			".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+			".gif": "image/gif", ".webp": "image/webp",
+		}[strings.ToLower(filepath.Ext(p))]
+		if mt == "" {
+			return nil, fmt.Errorf("image %s: unsupported type (png/jpg/gif/webp)", p)
+		}
+		out = append(out, llm.Image{MediaType: mt, DataB64: base64.StdEncoding.EncodeToString(data)})
+	}
+	return out, nil
+}
+
+// speakText synthesises speech for text and plays it (best effort).
+func speakText(text string) {
+	client, err := audio.FromEnv(os.Getenv("GIF_TTS_PROVIDER"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tts unavailable:", err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	data, ext, err := client.Speak(ctx, text)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tts error:", err)
+		return
+	}
+	path, played, err := audio.Play(ctx, data, ext)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tts playback error:", err)
+	}
+	fmt.Printf("tts: saved=%s played=%v\n", path, played)
+}
+
+// recordTask captures one microphone dictation (Enter start / Enter stop in a
+// plain terminal) and transcribes it with the configured STT provider.
+func recordTask(ctx context.Context) (string, error) {
+	stt, err := audio.FromEnv(os.Getenv("GIF_STT_PROVIDER"))
+	if err != nil {
+		return "", err
+	}
+	fmt.Fprint(os.Stderr, "Press Enter to START recording…")
+	_, _ = stdinReader.ReadString('\n')
+	rec, err := audio.StartRecorder(ctx)
+	if err != nil {
+		return "", err
+	}
+	fmt.Fprint(os.Stderr, "● recording — press Enter to STOP…")
+	_, _ = stdinReader.ReadString('\n')
+	data, err := rec.Stop()
+	if err != nil {
+		return "", err
+	}
+	text, err := stt.Transcribe(ctx, data, "recording.wav")
+	fmt.Fprintf(os.Stderr, "\ntranscribed: %s\n", text)
+	return text, err
+}
+
+type runConfig struct {
+	root             string
+	st               *store.Store
+	runID            string
+	policy           guard.Policy
+	checker          string
+	useMCP           bool
+	maxTurns         int
+	images           []llm.Image
+	prompt           bool
+	eventHook        func(kind string, payload map[string]any)
+	systemAppend     string
+	history          []llm.Message
+	maxContextTokens int
+}
+
+func runAgent(ctx context.Context, cfg runConfig, client llm.Client, task string) (agent.Result, error) {
+	if cfg.checker == "" {
+		if _, err := os.Stat(filepath.Join(cfg.root, "go.mod")); err != nil {
+			fmt.Fprintln(os.Stderr, "warning: no checker detected (no -checker and no go.mod) — runs stop on the model's claim only; pass -checker \"<test command>\" for verified stops")
+		}
+	}
+	reg := tools.NewRegistry(cfg.root)
+	var execFn agent.ToolFunc = reg.Call
+	schemas := tools.Schemas()
+	if cfg.useMCP {
+		exe, err := os.Executable()
+		if err != nil {
+			return agent.Result{}, err
+		}
+		mc, err := mcp.Dial(ctx, exe, "serve-mcp", "-workspace", cfg.root)
+		if err != nil {
+			return agent.Result{}, fmt.Errorf("mcp dial: %w", err)
+		}
+		defer mc.Close()
+		listed, err := mc.ListTools(ctx)
+		if err != nil {
+			return agent.Result{}, err
+		}
+		schemas = listed
+		execFn = mc.ToolFunc()
+	}
+	opts := agent.Options{
+		Tools:            schemas,
+		Images:           cfg.images,
+		SystemAppend:     cfg.systemAppend,
+		History:          cfg.history,
+		MaxContextTokens: cfg.maxContextTokens,
+		Tool:             gated(cfg.runID, cfg.st, cfg.policy, cfg.root, cfg.prompt, execFn),
+		VerifyDetail:     verifierWithDetail(cfg.root, cfg.checker, cfg.st, cfg.runID),
+		CheckAfterTurns:  true,
+		OnEvent: func(kind string, p map[string]any) {
+			_ = cfg.st.Event(cfg.runID, kind, p)
+			if cfg.eventHook != nil {
+				cfg.eventHook(kind, p)
+				return
+			}
+			switch kind {
+			case "llm":
+				fmt.Fprintf(os.Stderr, "[turn %v] tools=%v\n", p["turn"], p["tool_calls"])
+			case "heal":
+				fmt.Fprintf(os.Stderr, "[heal] %v\n", p)
+			}
+		},
+	}
+	return agent.RunWithOptions(ctx, client, task, agent.Budget{MaxTurns: cfg.maxTurns}, opts)
+}
+
+func cmdRun(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	task := fs.String("task", "", "coding task in natural language")
+	ws := fs.String("workspace", ".", "workspace root")
+	fake := fs.Bool("fake", false, "use deterministic fake LLM (claims completion immediately)")
+	script := fs.String("script", "", "path to script.json for the fake LLM")
+	model := fs.String("model", "", "model name for a real OpenAI-compatible LLM")
+	provider := fs.String("provider", "", "LLM provider: openai|openrouter|anthropic|google|xai|mistral|deepseek|qwen|glm|kimi|sarvam|ollama|custom (or GIF_PROVIDER)")
+	checker := fs.String("checker", "", "verifiable checker command (default go test ./... if go.mod present)")
+	useMCP := fs.Bool("mcp", false, "execute tools via MCP subprocess")
+	approve := fs.Bool("approve", false, "auto-approve destructive-pattern commands (still audited + checkpointed)")
+	maxTurns := fs.Int("max-turns", 25, "max agent turns")
+	useTUI := fs.Bool("tui", false, "Bubble Tea TUI: compose screen (type/dictate/attach images) + live run screen")
+	planFlag := fs.Bool("plan", false, "plan-and-execute: planner splits task into steps, each run as a worker brief (not with -tui)")
+	speak := fs.Bool("speak", false, "speak the final answer aloud (TTS)")
+	voice := fs.Bool("voice", false, "dictate the task by microphone (STT) instead of typing")
+	var imagePaths listFlag
+	fs.Var(&imagePaths, "image", "attach an image file (repeatable): png/jpg/gif/webp — also via TUI paste/drop")
+	_ = fs.Parse(args)
+	root, err := absRoot(*ws)
+	if err != nil {
+		return err
+	}
+	if *useTUI {
+		if fi, _ := os.Stdin.Stat(); fi == nil || (fi.Mode()&os.ModeCharDevice) == 0 {
+			fmt.Fprintln(os.Stderr, "-tui needs an interactive terminal (stdin is piped); falling back to plain mode")
+			*useTUI = false
+		}
+	}
+	if false && *useTUI { // compose program superseded by the persistent session prompt (run screen)
+		ttsC, _ := audio.FromEnv(os.Getenv("GIF_TTS_PROVIDER"))
+		sttC, _ := audio.FromEnv(os.Getenv("GIF_STT_PROVIDER"))
+		cs := &commands.State{MCP: *useMCP, Speak: *speak}
+		// Flags and env win; otherwise reuse the last TUI session's choice.
+		if *provider != "" || os.Getenv("GIF_PROVIDER") != "" {
+			cs.Provider, cs.Model = providerName(*provider), modelName(*model)
+		} else {
+			cs.Model = modelName(*model)
+			tui.ApplyPrefs(cs)
+			if cs.Provider == "" {
+				cs.Provider = providerName("")
+			}
+		}
+		prog := tea.NewProgram(tui.NewComposeWithState(context.Background(), ttsC, sttC, *task, cs), tea.WithAltScreen())
+		final, err := prog.Run()
+		if err != nil {
+			return err
+		}
+		fm, ok := final.(tui.ComposeModel)
+		if !ok {
+			return fmt.Errorf("tui: unexpected final model %T", final)
+		}
+		if fm.Cancelled() {
+			fmt.Println("cancelled")
+			os.Exit(130)
+		}
+		*task = fm.Task()
+		imagePaths = append(imagePaths, fm.Images()...)
+		if fm.State() != nil {
+			if fm.State().Provider != "" {
+				*provider = fm.State().Provider
+			}
+			if fm.State().Model != "" {
+				*model = fm.State().Model
+			}
+			*useMCP = fm.State().MCP
+			*speak = *speak || fm.State().Speak
+		}
+	}
+	if *voice {
+		text, err := recordTask(context.Background())
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(*task) == "" {
+			*task = text
+		} else {
+			*task += " " + text
+		}
+	}
+	if strings.TrimSpace(*task) == "" && !*useTUI && !*voice {
+		return cmdRepl(root, *provider, *model, *fake, *script, *checker, *useMCP, *approve, *maxTurns, *speak, imagePaths)
+	}
+	if strings.TrimSpace(*task) == "" && !*useTUI {
+		// -voice already filled the task above; reaching here means no
+		// usable task source. (-tui is exempt: the session prompt starts
+		// idle and the user types their first task there.)
+		return fmt.Errorf("-task is required (or -tui session prompt / -voice dictation / REPL)")
+	}
+	st, err := store.Open(root)
+	if err != nil {
+		return err
+	}
+	runID, err := st.NewRun(*task)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "gif run %s workspace=%s mcp=%v\n", runID, root, *useMCP)
+	client, err := buildClient(*provider, *model, *fake, *script)
+	if err != nil {
+		return err
+	}
+	images, err := loadImages(imagePaths)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	defer cancel()
+	cfg := runConfig{
+		root: root, st: st, runID: runID,
+		policy:           guard.Policy{Root: root, ApproveDestructive: *approve},
+		checker:          *checker,
+		useMCP:           *useMCP,
+		maxTurns:         *maxTurns,
+		images:           images,
+		prompt:           !*useTUI,
+		systemAppend:     heal.ContextText(root, *task),
+		maxContextTokens: contextTokenBudget(),
+	}
+	if *planFlag && *useTUI {
+		return fmt.Errorf("-plan is not supported with -tui yet (use REPL/plain mode)")
+	}
+	var res agent.Result
+	if *useTUI {
+		// Persistent session: ONE program whose Task box never disappears.
+		// Submit -> agent runs (events stream into the transcript above) ->
+		// Done -> focus returns to the prompt for the next task, with
+		// conversational history carried into each new run.
+		provInfo, modelInfo := providerName(*provider), modelName(*model)
+		if *fake || *script != "" {
+			provInfo, modelInfo = "fake", "scripted"
+		}
+		var prog *tea.Program
+		var mu sync.Mutex
+		var lastRes agent.Result
+		ranAny := false
+		var history []llm.Message
+		submit := func(task string, imgPaths []string) {
+			runID2, serr := st.NewRun(task)
+			if serr != nil {
+				go prog.Send(tui.DoneMsg{Status: "error", Note: serr.Error()})
+				return
+			}
+			imgs, lerr := loadImages(imgPaths)
+			if lerr != nil {
+				go prog.Send(tui.DoneMsg{Status: "error", Note: lerr.Error()})
+				return
+			}
+			cfg2 := cfg
+			cfg2.runID = runID2
+			cfg2.images = imgs
+			cfg2.systemAppend = heal.ContextText(root, task)
+			cfg2.history = append([]llm.Message{}, history...)
+			cfg2.eventHook = func(kind string, p map[string]any) {
+				prog.Send(tui.FormatEvent(kind, p))
+			}
+			rctx, cancel2 := context.WithTimeout(context.Background(), 20*time.Minute)
+			defer cancel2()
+			r, e := runAgent(rctx, cfg2, client, task)
+			_ = st.Event(runID2, "finished", map[string]any{"status": string(r.Status), "turns": r.Turns, "note": r.Note})
+			mu.Lock()
+			lastRes, ranAny = r, true
+			mu.Unlock()
+			history = append(history, llm.Message{Role: "user", Content: task})
+			fin := r.Final
+			if fin == "" {
+				fin = r.Note
+			}
+			if len(fin) > 500 {
+				fin = fin[:500]
+			}
+			history = append(history, llm.Message{Role: "assistant", Content: fin})
+			if len(history) > 10 {
+				history = history[len(history)-10:]
+			}
+			done := tui.DoneMsg{Status: "error", Note: fmt.Sprint(e)}
+			if e == nil {
+				done = tui.DoneMsg{Status: string(r.Status), Turns: r.Turns, Final: r.Final, Note: r.Note}
+			}
+			go prog.Send(done) // async: program may already have quit
+		}
+		// Policy/checker/checkpoint events are recorded straight to the
+		// store (not via the loop hook); mirror side events into the TUI.
+		st.Tap = func(kind string, p map[string]any) {
+			if tui.IsSideEvent(kind, p) && prog != nil {
+				prog.Send(tui.FormatEvent(kind, p))
+			}
+		}
+		defer func() { st.Tap = nil }()
+		cs := &commands.State{Provider: provInfo, Model: modelInfo, MCP: *useMCP, Speak: *speak,
+			Task: *task, Workspace: root, Files: workspaceFiles(root), Images: append([]string{}, imagePaths...)}
+		if *provider == "" && os.Getenv("GIF_PROVIDER") == "" {
+			tui.ApplyPrefs(cs)
+			if cs.Provider == "" {
+				cs.Provider = provInfo
+			}
+		}
+		if lessons, lerr := heal.LoadLessons(root); lerr == nil {
+			cs.Lessons = len(lessons)
+		}
+		ttsC, _ := audio.FromEnv(os.Getenv("GIF_TTS_PROVIDER"))
+		sttC, _ := audio.FromEnv(os.Getenv("GIF_STT_PROVIDER"))
+		model := tui.NewRunWithInfo(cancel, provInfo, modelInfo, *task)
+		model.EnableSessionPrompt(cs, ttsC, sttC, submit)
+		prog = tea.NewProgram(model, tea.WithAltScreen())
+		if _, perr := prog.Run(); perr != nil {
+			fmt.Fprintln(os.Stderr, "tui:", perr)
+		}
+		cancel()
+		mu.Lock()
+		res = lastRes
+		if !ranAny {
+			res = agent.Result{Status: agent.StatusDone}
+		}
+		mu.Unlock()
+	} else if *planFlag {
+		var planOut agent.PlanResult
+		planOut, err = agent.RunPlan(ctx, client, *task, func(ctx2 context.Context, brief string, idx int) (agent.Result, error) {
+			subID, serr := st.NewRun(brief)
+			if serr != nil {
+				return agent.Result{}, serr
+			}
+			cfg2 := cfg
+			cfg2.runID = subID
+			fmt.Fprintf(os.Stderr, "[plan step %d] %s\n", idx+1, brief)
+			return runAgent(ctx2, cfg2, client, brief)
+		}, func(kind string, p map[string]any) {
+			_ = st.Event(runID, kind, p)
+			if kind == "plan" {
+				fmt.Fprintf(os.Stderr, "plan steps: %v\n", p["steps"])
+			}
+		})
+		res = agent.Result{Status: planOut.Status, Turns: planOut.TotalTurns, Final: planOut.Final,
+			Note: fmt.Sprintf("plan: %d/%d steps done: %v", planOut.CompletedAt, len(planOut.Steps), planOut.Steps)}
+	} else {
+		res, err = runAgent(ctx, cfg, client, *task)
+	}
+	if err != nil {
+		return err
+	}
+	_ = st.Event(runID, "finished", map[string]any{"status": string(res.Status), "turns": res.Turns, "note": res.Note})
+	fmt.Printf("status=%s turns=%d run_id=%s\n", res.Status, res.Turns, runID)
+	if res.Final != "" {
+		fmt.Printf("final: %s\n", res.Final)
+	}
+	if res.Note != "" {
+		fmt.Printf("note: %s\n", res.Note)
+	}
+	fmt.Printf("transcript: %s\n", filepath.Join(root, ".gif", "runs", runID))
+	if *speak && res.Final != "" {
+		speakText(res.Final)
+	}
+	if res.Status != agent.StatusDone {
+		os.Exit(1)
+	}
+	return nil
+}
+
+func cmdServeMCP(args []string) error {
+	fs := flag.NewFlagSet("serve-mcp", flag.ExitOnError)
+	ws := fs.String("workspace", ".", "workspace root")
+	_ = fs.Parse(args)
+	root, err := absRoot(*ws)
+	if err != nil {
+		return err
+	}
+	srv := &mcp.Server{
+		Reg:    tools.Registry{Root: root},
+		Policy: guard.Policy{Root: root},
+	}
+	return srv.Serve(context.Background(), os.Stdin, os.Stdout)
+}
+
+func cmdRestore(args []string) error {
+	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+	ws := fs.String("workspace", ".", "workspace root")
+	runID := fs.String("run", "", "run id")
+	seq := fs.Int("seq", 1, "checkpoint sequence")
+	_ = fs.Parse(args)
+	if *runID == "" {
+		return fmt.Errorf("-run is required")
+	}
+	root, err := absRoot(*ws)
+	if err != nil {
+		return err
+	}
+	src := filepath.Join(root, ".gif", "runs", *runID, "checkpoints", fmt.Sprintf("%03d", *seq))
+	if _, err := os.Stat(src); err != nil {
+		return fmt.Errorf("checkpoint not found: %s", src)
+	}
+	if err := heal.Restore(root, src); err != nil {
+		return err
+	}
+	fmt.Printf("restored workspace %s to run %s checkpoint %03d\n", root, *runID, *seq)
+	return nil
+}
+
+// --- eval ---
+
+func parseTaskYAML(path string) map[string]string {
+	out := map[string]string{}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, ":")
+		if ok {
+			out[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"'`)
+		}
+	}
+	return out
+}
+
+func cmdEval(args []string) error {
+	fs := flag.NewFlagSet("eval", flag.ExitOnError)
+	tasksDir := fs.String("tasks", "evals/tasks", "directory of golden tasks")
+	useMCP := fs.Bool("mcp", false, "execute tools via MCP subprocess")
+	keep := fs.Bool("keep", false, "keep temp workspace copies")
+	_ = fs.Parse(args)
+	entries, err := os.ReadDir(*tasksDir)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for _, e := range entries {
+		if e.IsDir() {
+			ids = append(ids, e.Name())
+		}
+	}
+	sort.Strings(ids)
+	if len(ids) == 0 {
+		return fmt.Errorf("no tasks under %s", *tasksDir)
+	}
+	passed := 0
+	for _, id := range ids {
+		ok, turns, status, err := evalOne(id, filepath.Join(*tasksDir, id), *useMCP, *keep)
+		mark := "FAIL"
+		if ok {
+			mark = "PASS"
+			passed++
+		}
+		if err != nil {
+			fmt.Printf("%s %s error=%v\n", mark, id, err)
+		} else {
+			fmt.Printf("%s %s status=%s turns=%d\n", mark, id, status, turns)
+		}
+	}
+	fmt.Printf("eval: %d/%d passed\n", passed, len(ids))
+	if passed != len(ids) {
+		os.Exit(1)
+	}
+	return nil
+}
+
+func evalOne(id, taskDir string, useMCP, keep bool) (bool, int, string, error) {
+	meta := parseTaskYAML(filepath.Join(taskDir, "task.yaml"))
+	goal := meta["goal"]
+	if goal == "" {
+		goal = meta["task"]
+	}
+	checkerCmd := meta["checker"]
+	if checkerCmd == "" {
+		checkerCmd = "go test ./..."
+	}
+	maxTurns := 15
+	if v, err := strconv.Atoi(meta["max_turns"]); err == nil && v > 0 {
+		maxTurns = v
+	}
+	work, err := os.MkdirTemp("", "gif-eval-"+id+"-*")
+	if err != nil {
+		return false, 0, "", err
+	}
+	if !keep {
+		defer os.RemoveAll(work)
+	}
+	repoSrc := filepath.Join(taskDir, "repo")
+	if _, err := os.Stat(repoSrc); err != nil {
+		return false, 0, "", fmt.Errorf("missing repo/: %w", err)
+	}
+	if err := heal.CopyTree(repoSrc, work, nil); err != nil {
+		return false, 0, "", err
+	}
+	root, _ := absRoot(work)
+	st, err := store.Open(root)
+	if err != nil {
+		return false, 0, "", err
+	}
+	runID, err := st.NewRun(goal)
+	if err != nil {
+		return false, 0, "", err
+	}
+	var client llm.Client
+	scriptPath := filepath.Join(taskDir, meta["script"])
+	if meta["script"] == "" {
+		scriptPath = filepath.Join(taskDir, "script.json")
+	}
+	if _, err := os.Stat(scriptPath); err == nil {
+		client, err = loadScript(scriptPath)
+		if err != nil {
+			return false, 0, "", err
+		}
+	} else {
+		client = &llm.Fake{Script: []llm.Response{{Text: "fake: no script, claiming done"}}}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	res, err := runAgent(ctx, runConfig{
+		root: root, st: st, runID: runID,
+		policy:   guard.Policy{Root: root},
+		checker:  checkerCmd,
+		useMCP:   useMCP,
+		maxTurns: maxTurns,
+	}, client, goal)
+	if err != nil {
+		return false, 0, "", err
+	}
+	finalPass := verifier(root, checkerCmd, st, runID)(ctx)
+	return finalPass, res.Turns, string(res.Status), nil
+}
+
+func cmdModels(args []string) error {
+	fs := flag.NewFlagSet("models", flag.ExitOnError)
+	provider := fs.String("provider", "", "provider name (default GIF_PROVIDER/openai). ollama lists local models")
+	_ = fs.Parse(args)
+	name := providerName(*provider)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	models, err := llm.ListModelsFor(ctx, name)
+	if err != nil {
+		return fmt.Errorf("%w (for ollama: start `ollama serve`, pull with `ollama pull <model>`; endpoint honours OLLAMA_HOST)", err)
+	}
+	p, _ := llm.Lookup(name)
+	fmt.Printf("%s (%s) models:\n", name, p.Label)
+	for i, m := range models {
+		fmt.Printf("  %2d. %s\n", i+1, m)
+	}
+	if len(models) == 0 {
+		fmt.Println("  (none reported — for ollama run: ollama pull llama3.1)")
+	}
+	return nil
+}
+
+// cmdRepl is the plain-terminal interactive loop: type a task to run it,
+// slash commands manage provider/model/images/voice for the session.
+func cmdRepl(root, provider, model string, fake bool, script, checker string, useMCP, approve bool, maxTurns int, speakFlag bool, initImages []string) error {
+	st, err := store.Open(root)
+	if err != nil {
+		return err
+	}
+	client, err := buildClient(provider, model, fake, script)
+	if err != nil {
+		return err
+	}
+	state := &commands.State{Provider: providerName(provider), Model: modelName(model), MCP: useMCP, Speak: speakFlag, Images: append([]string{}, initImages...)}
+	cb := commands.Callbacks{
+		Models: func() ([]string, error) {
+			return llm.ListModelsFor(context.Background(), state.Provider)
+		},
+		Speak: func(text string) error {
+			c, err := audio.FromEnv(os.Getenv("GIF_TTS_PROVIDER"))
+			if err != nil {
+				return err
+			}
+			data, ext, err := c.Speak(context.Background(), text)
+			if err != nil {
+				return err
+			}
+			_, _, err = audio.Play(context.Background(), data, ext)
+			return err
+		},
+		Dictate: func() (string, error) { return recordTask(context.Background()) },
+		Clear:   func() { fmt.Print("\033[2J\033[H") },
+	}
+	fmt.Println("GIF REPL — type a task to run it, /help for slash commands, /exit to quit")
+	for {
+		fmt.Print("gif> ")
+		line, rerr := stdinReader.ReadString('\n')
+		line = strings.TrimSpace(line)
+		if line == "" {
+			if rerr != nil {
+				break // EOF
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "/") {
+			res, err := commands.Execute(context.Background(), state, cb, line)
+			if err != nil {
+				fmt.Println("error:", err)
+				continue
+			}
+			if res.Output != "" {
+				fmt.Println(res.Output)
+			}
+			if res.Quit {
+				break
+			}
+			if res.Action != "run" {
+				continue
+			}
+			line = state.Task
+		} else {
+			state.Task = line
+		}
+		// One agent run for this task line.
+		runID, err := st.NewRun(state.Task)
+		if err != nil {
+			return err
+		}
+		images, err := loadImages(state.Images)
+		if err != nil {
+			fmt.Println("error:", err)
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+		res, err := runAgent(ctx, runConfig{
+			root: root, st: st, runID: runID,
+			policy:           guard.Policy{Root: root, ApproveDestructive: approve},
+			checker:          checker,
+			useMCP:           state.MCP,
+			maxTurns:         maxTurns,
+			images:           images,
+			prompt:           true,
+			systemAppend:     heal.ContextText(root, state.Task),
+			maxContextTokens: contextTokenBudget(),
+		}, client, state.Task)
+		cancel()
+		if err != nil {
+			fmt.Println("error:", err)
+			continue
+		}
+		_ = st.Event(runID, "finished", map[string]any{"status": string(res.Status), "turns": res.Turns, "note": res.Note})
+		fmt.Printf("status=%s turns=%d run_id=%s\n", res.Status, res.Turns, runID)
+		if res.Final != "" {
+			fmt.Printf("final: %s\n", res.Final)
+		}
+		if res.Note != "" {
+			fmt.Printf("note: %s\n", res.Note)
+		}
+		if state.Speak && res.Final != "" {
+			speakText(res.Final)
+		}
+	}
+	return nil
+}
+
+func cmdIndex(args []string) error {
+	fs := flag.NewFlagSet("index", flag.ExitOnError)
+	ws := fs.String("workspace", ".", "workspace root")
+	query := fs.String("query", "", "print a context pack for this query")
+	_ = fs.Parse(args)
+	root, err := absRoot(*ws)
+	if err != nil {
+		return err
+	}
+	idx, err := rag.Build(root)
+	if err != nil {
+		return err
+	}
+	files, syms := idx.Stats()
+	snap := filepath.Join(root, ".gif", "index.json")
+	_ = idx.Save(snap)
+	fmt.Printf("index: %d files, %d symbols (skipped %d) -> %s\n", files, syms, idx.Skipped, snap)
+	if *query != "" {
+		fmt.Println(idx.Query(*query, 8000))
+	}
+	return nil
+}
+
+func cmdSleep(args []string) error {
+	fs := flag.NewFlagSet("sleep", flag.ExitOnError)
+	ws := fs.String("workspace", ".", "workspace root")
+	_ = fs.Parse(args)
+	root, err := absRoot(*ws)
+	if err != nil {
+		return err
+	}
+	rep, err := heal.Consolidate(root)
+	if err != nil {
+		return err
+	}
+	for _, ln := range rep.Lines {
+		fmt.Println(ln)
+	}
+	// Refresh the code index as part of the sleep cycle (doc 06 §3 step 4).
+	if idx, err := rag.Build(root); err == nil {
+		_ = idx.Save(filepath.Join(root, ".gif", "index.json"))
+		files, syms := idx.Stats()
+		fmt.Printf("index refreshed: %d files, %d symbols\n", files, syms)
+	}
+	return nil
+}
+
+func gifCard(name, url string) a2a.Card {
+	var skills []a2a.Skill
+	for _, s := range tools.Schemas() {
+		skills = append(skills, a2a.Skill{Name: s.Name, Description: s.Description})
+	}
+	if url == "" {
+		url = "http://127.0.0.1:8080"
+	}
+	return a2a.Card{
+		ProtocolVersion: "0.1", Name: name, URL: url, Version: version,
+		Description:  "GIF — Go Intelligent Fixer coding agent (self-healing, MCP tools, policy-gated)",
+		Skills:       skills,
+		Capabilities: map[string]bool{"streaming": false, "pushNotifications": false},
+	}
+}
+
+func cmdA2ACard(args []string) error {
+	fs := flag.NewFlagSet("a2a-card", flag.ExitOnError)
+	name := fs.String("name", "gif-agent", "agent name")
+	url := fs.String("url", "http://127.0.0.1:8080", "agent base URL")
+	_ = fs.Parse(args)
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(gifCard(*name, *url))
+}
+
+func cmdServeA2A(args []string) error {
+	fs := flag.NewFlagSet("serve-a2a", flag.ExitOnError)
+	ws := fs.String("workspace", ".", "workspace root")
+	host := fs.String("host", "127.0.0.1", "bind host")
+	port := fs.Int("port", 8080, "bind port")
+	name := fs.String("name", "gif-agent", "agent name")
+	fake := fs.Bool("fake", false, "use deterministic fake LLM")
+	script := fs.String("script", "", "path to script.json for the fake LLM")
+	provider := fs.String("provider", "", "LLM provider")
+	model := fs.String("model", "", "model name")
+	maxTurns := fs.Int("max-turns", 25, "max agent turns per delegated task")
+	_ = fs.Parse(args)
+	root, err := absRoot(*ws)
+	if err != nil {
+		return err
+	}
+	client, err := buildClient(*provider, *model, *fake, *script)
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(root)
+	if err != nil {
+		return err
+	}
+	addr := fmt.Sprintf("%s:%d", *host, *port)
+	card := gifCard(*name, "http://"+addr)
+	handler := a2a.NewHandler(card, func(ctx context.Context, taskID, task string) (a2a.Result, error) {
+		runID, err := st.NewRun(task)
+		if err != nil {
+			return a2a.Result{}, err
+		}
+		rctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
+		defer cancel()
+		res, err := runAgent(rctx, runConfig{
+			root: root, st: st, runID: runID,
+			policy:       guard.Policy{Root: root},
+			maxTurns:     *maxTurns,
+			systemAppend: heal.ContextText(root, task),
+		}, client, task)
+		if err != nil {
+			return a2a.Result{TaskID: taskID, Status: "failed", Summary: err.Error()}, nil
+		}
+		status := "partial"
+		if res.Status == agent.StatusDone {
+			status = "completed"
+		}
+		summary := res.Final
+		if summary == "" {
+			summary = res.Note
+		}
+		return a2a.Result{TaskID: taskID, Status: status, Summary: summary,
+			Artifacts: []string{filepath.Join(root, ".gif", "runs", runID)}}, nil
+	})
+	fmt.Fprintf(os.Stderr, "gif a2a agent %q listening on http://%s (card at /.well-known/agent-card.json)\n", *name, addr)
+	return http.ListenAndServe(addr, handler)
+}
+
+func cmdDelegate(args []string) error {
+	fs := flag.NewFlagSet("delegate", flag.ExitOnError)
+	url := fs.String("url", "", "agent base URL (from its Agent Card)")
+	task := fs.String("task", "", "task to delegate")
+	taskID := fs.String("task-id", "", "task id (default: timestamp)")
+	_ = fs.Parse(args)
+	if *url == "" || *task == "" {
+		return fmt.Errorf("-url and -task are required")
+	}
+	ctx := context.Background()
+	card, err := a2a.FetchCard(ctx, *url)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("agent: %s (%s) skills=%d\n", card.Name, card.URL, len(card.Skills))
+	id := *taskID
+	if id == "" {
+		id = "gif-" + time.Now().Format("20060102-150405")
+	}
+	res, err := a2a.Delegate(ctx, *url, id, *task)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(res)
+}
+
+func cmdProviders(args []string) error {
+	fmt.Printf("%-12s %-20s %-8s %-28s %s\n", "PROVIDER", "LABEL", "REGION", "KEY ENV", "NOTES")
+	for _, p := range llm.Providers {
+		fmt.Printf("%-12s %-20s %-8s %-28s %s\n", p.Name, p.Label, p.Region, strings.Join(p.KeyEnvs, "/"), p.Notes)
+	}
+	fmt.Println("\nSelect with -provider NAME -model NAME, or GIF_PROVIDER/GIF_LLM_MODEL env.")
+	fmt.Println("Any other OpenAI-compatible endpoint: GIF_LLM_BASE_URL + GIF_LLM_MODEL.")
+	return nil
+}
+
+func cmdTTS(args []string) error {
+	fs := flag.NewFlagSet("tts", flag.ExitOnError)
+	text := fs.String("text", "", "text to speak (or -stdin)")
+	useStdin := fs.Bool("stdin", false, "read text from stdin")
+	out := fs.String("out", "", "write audio to this file (default: temp file)")
+	play := fs.Bool("play", false, "also play the audio aloud")
+	_ = fs.Parse(args)
+	if *useStdin {
+		data, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return err
+		}
+		*text = string(data)
+	}
+	if strings.TrimSpace(*text) == "" {
+		return fmt.Errorf("-text (or -stdin) is required")
+	}
+	client, err := audio.FromEnv(os.Getenv("GIF_TTS_PROVIDER"))
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	data, ext, err := client.Speak(ctx, *text)
+	if err != nil {
+		return err
+	}
+	path := *out
+	if path == "" {
+		f, err := os.CreateTemp("", "gif-tts-*."+ext)
+		if err != nil {
+			return err
+		}
+		path = f.Name()
+		_ = f.Close()
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		return err
+	}
+	played := false
+	if *play {
+		_, played, _ = audio.Play(ctx, data, ext)
+	}
+	fmt.Printf("saved=%s bytes=%d played=%v\n", path, len(data), played)
+	return nil
+}
+
+func cmdSTT(args []string) error {
+	fs := flag.NewFlagSet("stt", flag.ExitOnError)
+	file := fs.String("file", "", "audio file to transcribe (wav/mp3/...)")
+	_ = fs.Parse(args)
+	if *file == "" {
+		return fmt.Errorf("-file is required")
+	}
+	data, err := os.ReadFile(*file)
+	if err != nil {
+		return err
+	}
+	client, err := audio.FromEnv(os.Getenv("GIF_STT_PROVIDER"))
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	text, err := client.Transcribe(ctx, data, filepath.Base(*file))
+	if err != nil {
+		return err
+	}
+	fmt.Println(text)
+	return nil
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "..."
+	}
+	return s
+}

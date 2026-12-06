@@ -1,0 +1,304 @@
+// Package tools implements the native coding tools behind one registry.
+// The same registry backs the MCP server (internal/mcp), so native and MCP
+// execution share identical behaviour — MCP is a transport, not a fork.
+package tools
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"gif/internal/guard"
+	"gif/internal/llm"
+	"gif/internal/rag"
+)
+
+const maxOut = 10000
+
+func capOut(s string) string {
+	if len(s) <= maxOut {
+		return s
+	}
+	head := s[:4000]
+	tail := s[len(s)-5500:]
+	return head + fmt.Sprintf("\n...[truncated %d bytes]...\n", len(s)-maxOut) + tail
+}
+
+func schema(name, desc, params string) llm.ToolSchema {
+	return llm.ToolSchema{Name: name, Description: desc, Parameters: json.RawMessage(params)}
+}
+
+// Schemas returns the tool catalogue advertised to the LLM / MCP listing.
+func Schemas() []llm.ToolSchema {
+	return []llm.ToolSchema{
+		schema("list_dir", "List files in a directory inside the workspace.", `{"type":"object","properties":{"path":{"type":"string","description":"relative dir, default ."}}}`),
+		schema("read_file", "Read a text file inside the workspace (output capped).", `{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}`),
+		schema("write_file", "Write a text file inside the workspace (creates parent dirs). Mutating: checkpointed first.", `{"type":"object","required":["path","content"],"properties":{"path":{"type":"string"},"content":{"type":"string"}}}`),
+		schema("edit_file", "Replace an exact string in a file with new content (surgical edit; prefer for small fixes). Errors if old is missing or ambiguous. Mutating: checkpointed first.", `{"type":"object","required":["path","old","new"],"properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"replace_all":{"type":"boolean"}}}`),
+		schema("search", "Search workspace text files for a literal string; returns path:line matches.", `{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"path":{"type":"string"}}}`),
+		schema("code_context", "Get a ranked, cited context pack from the codebase index (symbols, imports, matching snippets) for a query. Use before editing unfamiliar code.", `{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"path":{"type":"string","description":"optional subdir to index"}}}`),
+		schema("run_tests", "Run the project's tests (go test ./... for Go modules).", `{"type":"object","properties":{"command":{"type":"string","description":"override test command"}}}`),
+		schema("run_command", "Run a shell command in the workspace (policy-gated, timed out).", `{"type":"object","required":["command"],"properties":{"command":{"type":"string"}}}`),
+		schema("git_status", "git status --short in the workspace.", `{"type":"object","properties":{}}`),
+		schema("git_diff", "git diff in the workspace (capped).", `{"type":"object","properties":{}}`),
+	}
+}
+
+// Mutating reports whether a tool can change workspace files.
+func Mutating(name string) bool {
+	return name == "write_file" || name == "edit_file" || name == "run_command"
+}
+
+type indexCache struct {
+	once sync.Once
+	idx  *rag.Index
+	err  error
+}
+
+type Registry struct {
+	Root  string
+	cache *indexCache
+}
+
+// NewRegistry creates a registry with a lazily-built shared code index.
+func NewRegistry(root string) Registry {
+	return Registry{Root: root, cache: &indexCache{}}
+}
+
+func (r Registry) indexFor(root string) (*rag.Index, error) {
+	if r.cache != nil && root == r.Root {
+		r.cache.once.Do(func() { r.cache.idx, r.cache.err = rag.Build(root) })
+		return r.cache.idx, r.cache.err
+	}
+	return rag.Build(root)
+}
+
+func argsMap(raw json.RawMessage) map[string]any {
+	var m map[string]any
+	_ = json.Unmarshal(raw, &m)
+	if m == nil {
+		m = map[string]any{}
+	}
+	return m
+}
+
+func strArg(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+// resolve is defence-in-depth: guard already checked, tools re-check
+// (including symlink escapes) via the same policy resolver.
+func (r Registry) resolve(p string) (string, error) {
+	if p == "" {
+		p = "."
+	}
+	return guard.Policy{Root: r.Root}.ResolveInWorkspace(p)
+}
+
+// Call executes one tool call and returns (capped) output. Tool failures are
+// returned as errors; the agent loop turns them into structured tool results
+// the model can recover from (healing L1) — never swallowed, never fatal.
+func (r Registry) Call(ctx context.Context, call llm.ToolCall) (string, error) {
+	m := argsMap(call.Args)
+	switch call.Name {
+	case "list_dir":
+		abs, err := r.resolve(strArg(m, "path", "dir"))
+		if err != nil {
+			return "", err
+		}
+		entries, err := os.ReadDir(abs)
+		if err != nil {
+			return "", err
+		}
+		var names []string
+		for _, e := range entries {
+			s := e.Name()
+			if e.IsDir() {
+				s += "/"
+			}
+			names = append(names, s)
+		}
+		sort.Strings(names)
+		return capOut(strings.Join(names, "\n")), nil
+	case "read_file":
+		abs, err := r.resolve(strArg(m, "path", "file"))
+		if err != nil {
+			return "", err
+		}
+		data, err := os.ReadFile(abs)
+		if err != nil {
+			return "", err
+		}
+		return capOut(string(data)), nil
+	case "write_file":
+		abs, err := r.resolve(strArg(m, "path", "file"))
+		if err != nil {
+			return "", err
+		}
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(abs, []byte(strArg(m, "content")), 0o644); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("wrote %s (%d bytes)", strArg(m, "path", "file"), len(strArg(m, "content"))), nil
+	case "edit_file":
+		abs, err := r.resolve(strArg(m, "path", "file"))
+		if err != nil {
+			return "", err
+		}
+		data, err := os.ReadFile(abs)
+		if err != nil {
+			return "", err
+		}
+		oldStr, newStr := strArg(m, "old", "old_string"), strArg(m, "new", "new_string", "content")
+		if oldStr == "" {
+			return "", fmt.Errorf("edit_file: empty old string")
+		}
+		count := strings.Count(string(data), oldStr)
+		replaceAll, _ := m["replace_all"].(bool)
+		if count == 0 {
+			return "", fmt.Errorf("edit_file: old string not found in %s (file unchanged) — read the file first and copy the exact text", strArg(m, "path", "file"))
+		}
+		if count > 1 && !replaceAll {
+			return "", fmt.Errorf("edit_file: old string occurs %d times in %s — make it unique (include surrounding context) or set replace_all=true", count, strArg(m, "path", "file"))
+		}
+		out := strings.ReplaceAll(string(data), oldStr, newStr)
+		if count == 1 {
+			out = strings.Replace(string(data), oldStr, newStr, 1)
+		}
+		if err := os.WriteFile(abs, []byte(out), 0o644); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("edited %s (%d replacement(s))", strArg(m, "path", "file"), count), nil
+	case "search":
+		return r.search(ctx, strArg(m, "query"), strArg(m, "path", "dir"))
+	case "code_context":
+		q := strArg(m, "query", "task")
+		if q == "" {
+			return "", fmt.Errorf("code_context: empty query")
+		}
+		root := r.Root
+		if sub := strArg(m, "path", "dir"); sub != "" {
+			abs, err := r.resolve(sub)
+			if err != nil {
+				return "", err
+			}
+			root = abs
+		}
+		idx, err := r.indexFor(root)
+		if err != nil {
+			return "", err
+		}
+		return capOut(idx.Query(q, 8000)), nil
+	case "run_tests":
+		cmd := strArg(m, "command")
+		if cmd == "" {
+			cmd = "go test ./..."
+			if _, err := os.Stat(filepath.Join(r.Root, "go.mod")); err != nil {
+				cmd = "go test ./..."
+			}
+		}
+		return RunShell(ctx, r.Root, cmd, 90*time.Second)
+	case "run_command":
+		return RunShell(ctx, r.Root, strArg(m, "command", "cmd"), 30*time.Second)
+	case "git_status":
+		return RunShell(ctx, r.Root, "git status --short", 15*time.Second)
+	case "git_diff":
+		return RunShell(ctx, r.Root, "git diff", 15*time.Second)
+	default:
+		return "", fmt.Errorf("unknown tool %s", call.Name)
+	}
+}
+
+var skipDirs = map[string]bool{".git": true, ".gif": true, "vendor": true, "node_modules": true, "testdata": false}
+
+func (r Registry) search(_ context.Context, query, sub string) (string, error) {
+	if query == "" {
+		return "", fmt.Errorf("search: empty query")
+	}
+	root, err := r.resolve(sub)
+	if err != nil {
+		return "", err
+	}
+	var hits []string
+	err = filepath.Walk(root, func(path string, info fs.FileInfo, err error) error {
+		if err != nil {
+			return nil
+		}
+		if info.IsDir() {
+			if skipDirs[info.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !info.Mode().IsRegular() || info.Size() > 1<<20 {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		rel, _ := filepath.Rel(r.Root, path)
+		for i, line := range strings.Split(string(data), "\n") {
+			if strings.Contains(line, query) {
+				hits = append(hits, fmt.Sprintf("%s:%d:%s", rel, i+1, strings.TrimSpace(line)))
+				if len(hits) >= 100 {
+					return fs.SkipAll
+				}
+			}
+		}
+		return nil
+	})
+	if len(hits) == 0 {
+		return "no matches for " + query, nil
+	}
+	return capOut(strings.Join(hits, "\n")), err
+}
+
+// RunShell runs a command string in dir with timeout; output is combined
+// stdout+stderr, capped. A non-zero exit returns the output AND an error
+// carrying it, so the loop can show the model exactly what failed.
+func RunShell(ctx context.Context, dir, command string, timeout time.Duration) (string, error) {
+	if strings.TrimSpace(command) == "" {
+		return "", fmt.Errorf("empty command")
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var name string
+	var argv []string
+	if runtime.GOOS == "windows" {
+		name, argv = "cmd", []string{"/C", command}
+	} else {
+		name, argv = "sh", []string{"-c", command}
+	}
+	cmd := exec.CommandContext(ctx, name, argv...)
+	cmd.Dir = dir
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	out := capOut(buf.String())
+	if ctx.Err() == context.DeadlineExceeded {
+		return out, fmt.Errorf("command timed out after %s: %s\n%s", timeout, command, out)
+	}
+	if err != nil {
+		return out, fmt.Errorf("command failed (%s): %s\n%s", command, err, out)
+	}
+	return out, nil
+}

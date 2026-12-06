@@ -1,0 +1,275 @@
+package heal
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Lesson is one consolidated memory from sleep-time replay (doc 06 §3).
+type Lesson struct {
+	Pattern   string `json:"pattern"`
+	Lesson    string `json:"lesson"`
+	Evidence  string `json:"evidence,omitempty"`
+	SourceRun string `json:"source_run,omitempty"`
+	Uses      int    `json:"uses"`
+	LastSeen  string `json:"last_seen,omitempty"`
+}
+
+func lessonsPath(ws string) string { return filepath.Join(ws, ".gif", "lessons.json") }
+
+// LoadLessons reads .gif/lessons.json (missing file = no lessons yet).
+func LoadLessons(ws string) ([]Lesson, error) {
+	data, err := os.ReadFile(lessonsPath(ws))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []Lesson
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, fmt.Errorf("lessons.json: %w", err)
+	}
+	return out, nil
+}
+
+func SaveLessons(ws string, lessons []Lesson) error {
+	sort.Slice(lessons, func(i, j int) bool { return lessons[i].Uses > lessons[j].Uses })
+	if len(lessons) > 100 {
+		lessons = lessons[:100]
+	}
+	if err := os.MkdirAll(filepath.Join(ws, ".gif"), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(lessons, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(lessonsPath(ws), data, 0o644)
+}
+
+type SleepReport struct {
+	RunsScanned  int
+	Events       int
+	Added        int
+	Reinforced   int
+	Pruned       int
+	TotalLessons int
+	Lines        []string
+}
+
+type rawEvent struct {
+	Kind    string         `json:"kind"`
+	Payload map[string]any `json:"payload"`
+}
+
+func classifyText(patternHints string) (pattern, lesson string) {
+	t := strings.ToLower(patternHints)
+	first := ""
+	for _, ln := range strings.Split(patternHints, "\n") {
+		if s := strings.TrimSpace(ln); s != "" {
+			first = s
+			break
+		}
+	}
+	switch {
+	case strings.Contains(t, "timed out") || strings.Contains(t, "timeout"):
+		return "timeout", "Commands time out: narrow the scope — run targeted tests (go test ./pkg/... or -run <Name>) and split long commands."
+	case strings.Contains(t, "undefined:") || strings.Contains(t, "cannot find") || strings.Contains(t, "no required module"):
+		return "missing-symbol compile errors", "Compiler errors name missing symbols/imports: search/read for the real definitions first, fix the named error, then re-run the checker."
+	case strings.Contains(t, "no such file") || strings.Contains(t, "does not exist") || strings.Contains(t, "enoent"):
+		return "wrong-path tool errors", "Tool errors usually mean a wrong path: list_dir/search before reading or writing a guessed path."
+	case strings.Contains(t, "--- fail") || strings.Contains(t, "fail:") || strings.Contains(t, "FAIL"):
+		return "test failures", "Reproduce with the exact failing test first (go test -run <Name> -v), read its output, patch one root cause at a time."
+	default:
+		if len(first) > 90 {
+			first = first[:90]
+		}
+		return "checker failure: " + first, "Checker failed (" + first + "): read the output, fix the root cause, re-run the checker."
+	}
+}
+
+// Consolidate replays all run traces under <ws>/.gif/runs, extracts lessons,
+// merges them into lessons.json (deduped by pattern, uses counted), prunes
+// beyond the cap, saves, and returns a human-readable report. This is the
+// sleep-time healing cycle of doc 06 §3 — offline, reversible, inspectable.
+func Consolidate(ws string) (SleepReport, error) {
+	rep := SleepReport{}
+	existing, err := LoadLessons(ws)
+	if err != nil {
+		return rep, err
+	}
+	byPattern := map[string]*Lesson{}
+	for i := range existing {
+		byPattern[existing[i].Pattern] = &existing[i]
+	}
+	before := len(byPattern)
+
+	runsRoot := filepath.Join(ws, ".gif", "runs")
+	entries, _ := os.ReadDir(runsRoot)
+	now := time.Now().UTC().Format(time.RFC3339)
+	extracted := map[string]Lesson{} // pattern -> candidate (last wins for evidence)
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		rep.RunsScanned++
+		f, err := os.Open(filepath.Join(runsRoot, e.Name(), "events.jsonl"))
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 1024*1024), 4*1024*1024)
+		for sc.Scan() {
+			var ev rawEvent
+			if json.Unmarshal(sc.Bytes(), &ev) != nil {
+				continue
+			}
+			rep.Events++
+			p := ev.Payload
+			add := func(pattern, lesson, evidence string) {
+				extracted[pattern] = Lesson{Pattern: pattern, Lesson: lesson, Evidence: evidence, SourceRun: e.Name(), LastSeen: now}
+			}
+			switch ev.Kind {
+			case "checker_fail":
+				pattern, lesson := classifyText(fmt.Sprint(p["detail"]))
+				add(pattern, lesson, truncate(fmt.Sprint(p["detail"]), 200))
+			case "checker":
+				if p["pass"] == false {
+					pattern, lesson := classifyText(fmt.Sprint(p["output"]))
+					add(pattern, lesson, truncate(fmt.Sprint(p["output"]), 200))
+				}
+			case "tool":
+				res := fmt.Sprint(p["result"])
+				if strings.Contains(res, "tool error") || strings.Contains(res, "no such file") {
+					pattern, lesson := classifyText(res)
+					add(pattern, lesson, truncate(res, 200))
+				}
+			case "heal":
+				if p["action"] == "loop_blocked_set" || p["action"] == "loop_blocked" {
+					add("repeated identical tool call loop", "Stop re-calling the same tool with identical args; if blocked, switch tool or write the fix from what you already read.", fmt.Sprint(p["tool"]))
+				}
+			case "policy":
+				if p["decision"] == "deny" || p["decision"] == "ask" {
+					add("policy-denied actions", "Policy denied/needs approval (outside workspace, secret, or destructive): stay inside the workspace or choose a safer tool; do not retry the denied call unchanged.", fmt.Sprint(p["reason"]))
+				}
+			}
+		}
+		_ = f.Close()
+	}
+	for pattern, cand := range extracted {
+		if old, ok := byPattern[pattern]; ok {
+			old.Uses++
+			old.LastSeen = now
+			old.Evidence = cand.Evidence
+			rep.Reinforced++
+		} else {
+			c := cand
+			c.Uses = 1
+			byPattern[pattern] = &c
+			rep.Added++
+		}
+	}
+	var all []Lesson
+	for _, l := range byPattern {
+		all = append(all, *l)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Uses > all[j].Uses })
+	if len(all) > 100 {
+		rep.Pruned = len(all) - 100
+		all = all[:100]
+	}
+	rep.TotalLessons = len(all)
+	if err := SaveLessons(ws, all); err != nil {
+		return rep, err
+	}
+	rep.Lines = append(rep.Lines,
+		fmt.Sprintf("sleep: scanned %d runs / %d events", rep.RunsScanned, rep.Events),
+		fmt.Sprintf("lessons: +%d new, %d reinforced, %d pruned, %d total (was %d)", rep.Added, rep.Reinforced, rep.Pruned, len(all), before),
+	)
+	for _, l := range all {
+		if l.Uses >= 1 {
+			rep.Lines = append(rep.Lines, fmt.Sprintf("  • [%s] %s (used ×%d)", l.Pattern, l.Lesson, l.Uses))
+		}
+	}
+	return rep, nil
+}
+
+// RelevantLessons returns the top-n lessons whose text overlaps the task.
+func RelevantLessons(ws, task string, n int) []Lesson {
+	lessons, err := LoadLessons(ws)
+	if err != nil || len(lessons) == 0 {
+		return nil
+	}
+	toks := tokenizeWords(task)
+	type scored struct {
+		l     Lesson
+		score int
+	}
+	var ss []scored
+	for _, l := range lessons {
+		text := strings.ToLower(l.Pattern + " " + l.Lesson)
+		score := 0
+		for tok := range toks {
+			if strings.Contains(text, tok) {
+				score++
+			}
+		}
+		if score > 0 {
+			ss = append(ss, scored{l, score})
+		}
+	}
+	sort.Slice(ss, func(i, j int) bool {
+		if ss[i].score != ss[j].score {
+			return ss[i].score > ss[j].score
+		}
+		return ss[i].l.Uses > ss[j].l.Uses
+	})
+	if len(ss) > n {
+		ss = ss[:n]
+	}
+	var out []Lesson
+	for _, s := range ss {
+		out = append(out, s.l)
+	}
+	return out
+}
+
+// ContextText formats relevant lessons for injection into a run's system prompt.
+func ContextText(ws, task string) string {
+	rel := RelevantLessons(ws, task, 5)
+	if len(rel) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("Lessons from previous runs (sleep consolidation — apply where relevant):")
+	for _, l := range rel {
+		fmt.Fprintf(&b, "\n- [%s] %s (used ×%d)", l.Pattern, l.Lesson, l.Uses)
+	}
+	return b.String()
+}
+
+func tokenizeWords(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, f := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	}) {
+		if len(f) > 2 {
+			out[f] = true
+		}
+	}
+	return out
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
+}

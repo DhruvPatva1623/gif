@@ -1,0 +1,4 @@
+goal: Fix Add in add.go so that it returns the sum of its two arguments. All tests must pass.
+checker: go test ./...
+script: script.json
+max_turns: 10

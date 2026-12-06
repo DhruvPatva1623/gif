@@ -1,0 +1,64 @@
+package guard
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func pol(t *testing.T, approve bool) Policy {
+	root := t.TempDir()
+	abs, _ := filepath.Abs(root)
+	return Policy{Root: abs, ApproveDestructive: approve}
+}
+
+func TestInsideAllowed(t *testing.T) {
+	d, _ := pol(t, false).Check("read_file", json.RawMessage(`{"path":"src/main.go"}`))
+	if d != Allow {
+		t.Fatalf("want allow, got %v", d)
+	}
+}
+
+func TestEscapeDenied(t *testing.T) {
+	d, reason := pol(t, false).Check("write_file", json.RawMessage(`{"path":"../evil.go","content":"x"}`))
+	if d != Deny {
+		t.Fatalf("want deny, got %v (%s)", d, reason)
+	}
+}
+
+func TestSecretDenied(t *testing.T) {
+	d, _ := pol(t, false).Check("read_file", json.RawMessage(`{"path":".env"}`))
+	if d != Deny {
+		t.Fatalf("want deny for .env, got %v", d)
+	}
+}
+
+func TestSymlinkEscapeDenied(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	_ = os.WriteFile(secret, []byte("x"), 0o644)
+	link := filepath.Join(ws, "link.txt")
+	if err := os.Symlink(secret, link); err != nil {
+		t.Skipf("cannot create symlink here: %v", err)
+	}
+	p := pol(t, false)
+	// pol() roots at its own TempDir; rebuild with ws as root.
+	absWs, _ := filepath.Abs(ws)
+	p.Root = absWs
+	d, reason := p.Check("read_file", json.RawMessage(`{"path":"link.txt"}`))
+	if d != Deny {
+		t.Fatalf("symlink escape must be denied, got %v (%s)", d, reason)
+	}
+}
+
+func TestDestructiveAskThenApprove(t *testing.T) {
+	args := json.RawMessage(`{"command":"rm -rf /tmp/x"}`)
+	if d, _ := pol(t, false).Check("run_command", args); d != Ask {
+		t.Fatalf("want ask, got %v", d)
+	}
+	if d, _ := pol(t, true).Check("run_command", args); d != Allow {
+		t.Fatalf("with approve want allow, got %v", d)
+	}
+}

@@ -1,0 +1,153 @@
+// Package guard is the policy plane (doc 07). Invariant: no tool call
+// reaches execution without passing here. The model proposes; policy disposes.
+package guard
+
+import (
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+)
+
+type Decision int
+
+const (
+	Deny Decision = iota
+	Ask
+	Allow
+)
+
+func (d Decision) String() string {
+	switch d {
+	case Allow:
+		return "allow"
+	case Ask:
+		return "ask"
+	default:
+		return "deny"
+	}
+}
+
+type Policy struct {
+	Root               string // absolute workspace root
+	ApproveDestructive bool   // CLI --approve: Ask becomes Allow (still audited)
+}
+
+var destructive = []string{
+	"rm -rf", "rm -fr", "rmdir /s", "del /s", "mkfs", "dd if=", "format ",
+	"drop table", "drop database", "truncate table", "sudo ", "su -",
+	"chmod 777", "chown ", "shutdown", "reboot", "curl ", "wget ",
+	"powershell -enc", "invoke-expression", "iex ",
+}
+
+var secretNames = map[string]bool{
+	".env": true, "id_rsa": true, "id_ed25519": true, "id_ecdsa": true,
+	"credentials": true, ".git-credentials": true, ".netrc": true,
+}
+
+func isSecret(base string) bool {
+	b := strings.ToLower(base)
+	if secretNames[b] || strings.HasPrefix(b, ".env.") {
+		return true
+	}
+	for _, suf := range []string{".pem", ".key", ".p12", ".pfx"} {
+		if strings.HasSuffix(b, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveInWorkspace cleans target (joined to root if relative) and verifies
+// it stays inside the workspace — including through symlinks: a symlinked
+// file or directory inside the workspace that points outside is denied.
+// Returns the original cleaned absolute path (safe to operate on) or an error.
+func (p Policy) ResolveInWorkspace(target string) (string, error) {
+	abs := target
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(p.Root, abs)
+	}
+	abs = filepath.Clean(abs)
+	// Lexical check first (fast path / non-existent deep paths).
+	rel, err := filepath.Rel(p.Root, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q escapes workspace %q", target, p.Root)
+	}
+	// Symlink-aware check: resolve the root and the target (or its nearest
+	// existing parent for not-yet-created files) and re-check containment.
+	rootEval := evalPath(p.Root)
+	targetEval := evalPathForWrite(abs)
+	relEval, err := filepath.Rel(rootEval, targetEval)
+	if err != nil || relEval == ".." || strings.HasPrefix(relEval, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q escapes workspace %q (via symlink)", target, p.Root)
+	}
+	if strings.Contains(abs, ".ssh") || strings.Contains(targetEval, ".ssh") {
+		return "", fmt.Errorf("path %q is in a forbidden location", target)
+	}
+	return abs, nil
+}
+
+func evalPath(p string) string {
+	if e, err := filepath.EvalSymlinks(p); err == nil {
+		return e
+	}
+	return filepath.Clean(p)
+}
+
+func evalPathForWrite(abs string) string {
+	if e, err := filepath.EvalSymlinks(abs); err == nil {
+		return e
+	}
+	parent := filepath.Dir(abs)
+	if e, err := filepath.EvalSymlinks(parent); err == nil {
+		return filepath.Join(e, filepath.Base(abs))
+	}
+	return abs
+}
+
+func argString(args json.RawMessage, keys ...string) string {
+	var m map[string]any
+	if json.Unmarshal(args, &m) != nil {
+		return ""
+	}
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// Check gates one tool call. Returns decision + human-readable reason (audited).
+func (p Policy) Check(tool string, args json.RawMessage) (Decision, string) {
+	switch tool {
+	case "read_file", "write_file", "edit_file", "list_dir", "search", "code_context":
+		path := argString(args, "path", "file", "dir")
+		if path == "" && tool != "list_dir" && tool != "search" && tool != "code_context" {
+			return Deny, "missing path argument"
+		}
+		abs, err := p.ResolveInWorkspace(path)
+		if err != nil {
+			return Deny, err.Error()
+		}
+		if isSecret(filepath.Base(abs)) {
+			return Deny, "secret-looking file is off limits: " + filepath.Base(abs)
+		}
+		return Allow, "inside workspace"
+	case "run_command":
+		cmd := strings.ToLower(argString(args, "command", "cmd"))
+		for _, bad := range destructive {
+			if strings.Contains(cmd, bad) {
+				if p.ApproveDestructive {
+					return Allow, "destructive pattern present but --approve set: " + bad
+				}
+				return Ask, "potentially destructive/network command (" + strings.TrimSpace(bad) + ") needs approval"
+			}
+		}
+		return Allow, "command not on destructive list"
+	case "run_tests", "git_diff", "git_status":
+		return Allow, "read-only tool"
+	default:
+		return Deny, "unknown tool: " + tool
+	}
+}

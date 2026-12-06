@@ -1,0 +1,234 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"gif/internal/llm"
+)
+
+type doctorCheck struct {
+	name, status, detail, hint string // status: PASS | WARN | FAIL
+}
+
+func fileHash(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// cmdDoctor diagnoses provider connection + environment so users can detect
+// problems (no key, wrong model, server down, stale binary) before a run.
+func cmdDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	providerF := fs.String("provider", "", "provider to check (default GIF_PROVIDER/openai)")
+	modelF := fs.String("model", "", "model to check exists (default GIF_LLM_MODEL)")
+	ws := fs.String("workspace", ".", "workspace to check")
+	_ = fs.Parse(args)
+
+	var checks []doctorCheck
+	add := func(name, status, detail, hint string) {
+		checks = append(checks, doctorCheck{name, status, detail, hint})
+	}
+	pass := func(name, detail string) { add(name, "PASS", detail, "") }
+	warn := func(name, detail, hint string) { add(name, "WARN", detail, hint) }
+	fail := func(name, detail, hint string) { add(name, "FAIL", detail, hint) }
+
+	// 1. Binary identity / stale-install detection.
+	if exe, err := os.Executable(); err == nil {
+		detail := exe
+		if info, err := os.Stat(exe); err == nil {
+			detail += " (modified " + info.ModTime().Format("2006-01-02 15:04") + ")"
+		}
+		pass("binary", version+" at "+detail)
+		local := filepath.Join(*ws, "gif.exe")
+		if abs, _ := filepath.Abs(local); abs != "" && exe != abs {
+			if _, err := os.Stat(abs); err == nil {
+				if fileHash(exe) != fileHash(abs) {
+					warn("binary freshness", "installed `gif` differs from "+abs, "you may be running a stale build: rebuild with `go build -o gif.exe ./cmd/gif` in the repo and copy it over, or use .\\gif.exe from the repo")
+				} else {
+					pass("binary freshness", "installed binary matches repo gif.exe")
+				}
+			}
+		}
+	}
+
+	// 2. Provider + key.
+	pname := providerName(*providerF)
+	p, ok := llm.Lookup(pname)
+	if !ok {
+		fail("provider", pname+" not found", "run `gif providers` for valid names")
+	} else {
+		pass("provider", fmt.Sprintf("%s (%s, %s)", p.Name, p.Label, p.Region))
+		if p.KeyNeeded {
+			keySet := false
+			var setVia string
+			for _, e := range p.KeyEnvs {
+				if os.Getenv(e) != "" {
+					keySet, setVia = true, e
+					break
+				}
+			}
+			switch {
+			case keySet:
+				pass("api key", "found via "+setVia+" (value hidden)")
+			case os.Getenv("GIF_LLM_API_KEY") != "":
+				pass("api key", "found via GIF_LLM_API_KEY (value hidden)")
+			default:
+				fail("api key", "no key found (checked "+strings.Join(p.KeyEnvs, ", ")+", GIF_LLM_API_KEY)",
+					"set it in PowerShell: $env:"+p.KeyEnvs[0]+"=\"<your key>\"  (then reopen terminal or set User env; see docs/17)")
+			}
+		} else {
+			pass("api key", "not required for "+p.Name)
+		}
+	}
+
+	// 3. Endpoint / model reachability.
+	model := modelName(*modelF)
+	if ok {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if p.Name == "ollama" {
+			c, _, err := llm.ResolveClient("ollama", "")
+			if err != nil {
+				fail("ollama endpoint", err.Error(), "check OLLAMA_HOST / GIF_LLM_BASE_URL")
+			} else if models, err := llm.OllamaModels(ctx, c.BaseURL); err != nil {
+				fail("ollama endpoint", err.Error(), "start the server: `ollama serve`, then re-check")
+			} else {
+				pass("ollama endpoint", fmt.Sprintf("%d local models at %s", len(models), c.BaseURL))
+				if model != "" {
+					lm := strings.ToLower(model)
+					switch {
+					case strings.Contains(lm, "embed") || strings.Contains(lm, "bge"):
+						fail("model", model+" looks like an embedding model — it cannot chat or call tools", "pick a chat/coder model, e.g. from `gif models -provider ollama`")
+					default:
+						found := false
+						for _, m := range models {
+							if m == model {
+								found = true
+							}
+						}
+						if found {
+							pass("model", model+" is installed locally")
+						} else {
+							fail("model", model+" not in local models", "install it: ollama pull "+model+"  — or pick one from `gif models -provider ollama`")
+						}
+					}
+				} else {
+					warn("model", "no -model/GIF_LLM_MODEL set", "pass -model <tag> from the list above")
+				}
+			}
+		} else if p.KeyNeeded && (os.Getenv("GIF_LLM_API_KEY") != "" || anyEnvSet(p.KeyEnvs)) {
+			models, err := llm.ListModelsFor(ctx, pname)
+			if err != nil {
+				warn("endpoint", "model list failed: "+err.Error(), "check key validity, network, and GIF_LLM_BASE_URL override")
+			} else {
+				pass("endpoint", fmt.Sprintf("reachable, %d models listed", len(models)))
+				if model != "" {
+					found := false
+					for _, m := range models {
+						if m == model {
+							found = true
+						}
+					}
+					if found {
+						pass("model", model+" exists at this provider")
+					} else {
+						warn("model", model+" not in provider list (list may be truncated or name differs)", "check exact id via `gif models -provider "+pname+"`")
+					}
+				}
+			}
+		} else if !p.KeyNeeded {
+			models, err := llm.ListModelsFor(ctx, pname)
+			if err != nil {
+				warn("endpoint", "model list failed: "+err.Error(), "is the local server running on its usual port?")
+			} else {
+				pass("endpoint", fmt.Sprintf("reachable, %d models", len(models)))
+			}
+		}
+	}
+
+	// 4. Voice tools.
+	if _, err := exec.LookPath("ffmpeg"); err == nil {
+		pass("voice (ffmpeg)", "found — microphone dictation available")
+	} else {
+		warn("voice (ffmpeg)", "not found", "install ffmpeg for -voice/Ctrl+R dictation (TTS playback still saves audio files)")
+	}
+	if _, err := exec.LookPath("ffplay"); err == nil {
+		pass("voice playback (ffplay)", "found")
+	} else {
+		warn("voice playback (ffplay)", "not found — TTS will save audio files (Windows WAV playback may still work)", "optional: install ffplay for louder playback")
+	}
+
+	// 5. Terminal + workspace.
+	if fi, _ := os.Stdin.Stat(); fi != nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+		pass("terminal", "interactive stdin — TUI (-tui) available")
+	} else {
+		warn("terminal", "stdin is piped — TUI falls back to plain mode", "run `gif run -tui` in a real terminal window for the interactive UI")
+	}
+	root, err := absRoot(*ws)
+	if err != nil {
+		fail("workspace", err.Error(), "pass -workspace <dir>")
+	} else if info, err := os.Stat(root); err != nil || !info.IsDir() {
+		fail("workspace", root+" is not a directory", "pass -workspace <repo dir>")
+	} else {
+		probe := filepath.Join(root, ".gif", "doctor.tmp")
+		writeOK := os.MkdirAll(filepath.Join(root, ".gif"), 0o755) == nil &&
+			os.WriteFile(probe, []byte("x"), 0o644) == nil
+		_ = os.Remove(probe)
+		if writeOK {
+			pass("workspace", root+" writable")
+		} else {
+			fail("workspace", root+" not writable", "runs store state under .gif/ — pick a writable repo copy")
+		}
+		if _, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
+			pass("checker", "go.mod found — default checker `go test ./...` available")
+		} else {
+			warn("checker", "no go.mod here", "pass -checker \"<your test command>\" for verified stops, or the model claim ends runs")
+		}
+	}
+
+	fails, warns := 0, 0
+	for _, c := range checks {
+		line := fmt.Sprintf("[%-4s] %-24s %s", c.status, c.name, c.detail)
+		fmt.Println(line)
+		if c.hint != "" && c.status != "PASS" {
+			fmt.Printf("         fix: %s\n", c.hint)
+		}
+		switch c.status {
+		case "FAIL":
+			fails++
+		case "WARN":
+			warns++
+		}
+	}
+	fmt.Printf("doctor: %d pass, %d warn, %d fail\n", len(checks)-fails-warns, warns, fails)
+	if fails > 0 {
+		return fmt.Errorf("doctor found %d failing check(s) — fix the FAIL lines above", fails)
+	}
+	return nil
+}
+
+func anyEnvSet(names []string) bool {
+	for _, n := range names {
+		if os.Getenv(n) != "" {
+			return true
+		}
+	}
+	return false
+}

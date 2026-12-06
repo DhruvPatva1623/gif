@@ -1,0 +1,12 @@
+[
+  {
+    "Text": "Add currently subtracts. Fixing it to return the sum.",
+    "ToolCalls": [
+      {
+        "Name": "write_file",
+        "Args": {"path": "add.go", "content": "package add\n\n// Add returns the sum of a and b.\nfunc Add(a, b int) int { return a + b }\n"}
+      }
+    ]
+  },
+  { "Text": "Fixed Add; tests should now pass." }
+]
