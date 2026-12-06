@@ -9,9 +9,9 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"gif/internal/audio"
-	"gif/internal/commands"
-	"gif/internal/llm"
+	"github.com/KunjShah95/gif/internal/audio"
+	"github.com/KunjShah95/gif/internal/commands"
+	"github.com/KunjShah95/gif/internal/llm"
 )
 
 var userMsgStyle = lipgloss.NewStyle().Background(theme.SelBg).Foreground(theme.Text).Padding(0, 1)

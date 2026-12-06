@@ -6,7 +6,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"gif/internal/commands"
+	"github.com/KunjShah95/gif/internal/commands"
 )
 
 func typeText(m Model, s string) Model {

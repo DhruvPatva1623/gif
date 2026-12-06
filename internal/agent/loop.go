@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"gif/internal/llm"
+	"github.com/KunjShah95/gif/internal/llm"
 )
 
 // ToolFunc executes one already-gated tool call (policy + checkpoint wiring

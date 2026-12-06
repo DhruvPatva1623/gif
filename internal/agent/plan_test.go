@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"gif/internal/llm"
+	"github.com/KunjShah95/gif/internal/llm"
 )
 
 func TestParseSteps(t *testing.T) {

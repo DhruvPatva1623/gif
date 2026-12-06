@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"gif/internal/llm"
+	"github.com/KunjShah95/gif/internal/llm"
 )
 
 // ParseSteps extracts a step list from a planner response: a JSON array of

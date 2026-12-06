@@ -10,8 +10,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
-	"gif/internal/commands"
-	"gif/internal/llm"
+	"github.com/KunjShah95/gif/internal/commands"
+	"github.com/KunjShah95/gif/internal/llm"
 )
 
 // bareCommands run immediately when chosen (no arguments required);

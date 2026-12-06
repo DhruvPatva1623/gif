@@ -9,7 +9,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 
-	"gif/internal/commands"
+	"github.com/KunjShah95/gif/internal/commands"
 )
 
 func TestPrefsRememberAndApply(t *testing.T) {

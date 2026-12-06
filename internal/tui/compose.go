@@ -11,10 +11,10 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
-	"gif/internal/audio"
-	"gif/internal/commands"
-	"gif/internal/llm"
-	"gif/internal/tools"
+	"github.com/KunjShah95/gif/internal/audio"
+	"github.com/KunjShah95/gif/internal/commands"
+	"github.com/KunjShah95/gif/internal/llm"
+	"github.com/KunjShah95/gif/internal/tools"
 )
 
 // Compose messages (async voice/clipboard results)

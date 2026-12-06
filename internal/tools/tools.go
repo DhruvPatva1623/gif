@@ -18,9 +18,9 @@ import (
 	"sync"
 	"time"
 
-	"gif/internal/guard"
-	"gif/internal/llm"
-	"gif/internal/rag"
+	"github.com/KunjShah95/gif/internal/guard"
+	"github.com/KunjShah95/gif/internal/llm"
+	"github.com/KunjShah95/gif/internal/rag"
 )
 
 const maxOut = 10000

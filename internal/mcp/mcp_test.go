@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"gif/internal/guard"
-	"gif/internal/tools"
+	"github.com/KunjShah95/gif/internal/guard"
+	"github.com/KunjShah95/gif/internal/tools"
 )
 
 func TestHandleToolsListAndCall(t *testing.T) {

@@ -32,8 +32,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
-	"gif/internal/audio"
-	"gif/internal/commands"
+	"github.com/KunjShah95/gif/internal/audio"
+	"github.com/KunjShah95/gif/internal/commands"
 )
 
 // EventMsg is one agent-loop event rendered as a transcript entry.

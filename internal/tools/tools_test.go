@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"gif/internal/llm"
+	"github.com/KunjShah95/gif/internal/llm"
 )
 
 func call(t *testing.T, r Registry, name, args string) string {

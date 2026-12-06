@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"gif/internal/commands"
+	"github.com/KunjShah95/gif/internal/commands"
 )
 
 // Prefs is what the TUI remembers between sessions: the last provider and

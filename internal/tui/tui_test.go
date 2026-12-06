@@ -10,7 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"gif/internal/audio"
+	"github.com/KunjShah95/gif/internal/audio"
 )
 
 func TestRunModelEventsAndDone(t *testing.T) {

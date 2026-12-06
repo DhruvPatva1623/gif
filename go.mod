@@ -1,4 +1,4 @@
-module gif
+module github.com/KunjShah95/gif
 
 go 1.24.2
 

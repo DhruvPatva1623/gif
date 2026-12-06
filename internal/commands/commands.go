@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"gif/internal/llm"
+	"github.com/KunjShah95/gif/internal/llm"
 )
 
 // State is the mutable session configuration slash commands operate on.

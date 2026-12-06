@@ -14,9 +14,9 @@ import (
 	"strings"
 	"sync"
 
-	"gif/internal/guard"
-	"gif/internal/llm"
-	"gif/internal/tools"
+	"github.com/KunjShah95/gif/internal/guard"
+	"github.com/KunjShah95/gif/internal/llm"
+	"github.com/KunjShah95/gif/internal/tools"
 )
 
 type rpcReq struct {

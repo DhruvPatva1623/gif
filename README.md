@@ -6,7 +6,8 @@
 > Intelligent Fixer** (pronounced “jiff”) — Go-based, and a *fixer*: healing,
 > checkpoint-rollback, and sleep-time consolidation are the product. This
 > replaces the former working title “RelayOps” (the `C:\RELAYOPS` folder name
-> is a legacy path only; the project, binary `gif`, and Go module are “gif”).
+> is a legacy path only; the project and binary are `gif`, module
+> `github.com/KunjShah95/gif`).
 
 A final-year project that builds a coding agent **from scratch in Go** — no Python
 LangChain wrapper — implementing, in prioritised depth:
@@ -20,6 +21,14 @@ self-healing ( incl. a *sleep-time consolidation* cycle) · self-improvement
 > **One-line pitch for your supervisor:** *How can we build coding agents that are
 > reliable, safer, and cheaper — by implementing the agent loop, tool protocol,
 > recovery, and evaluation harness ourselves in Go, and measuring what actually helps?*
+
+## Screenshots
+
+![GIF session demo — type a task, watch it run in the transcript, session panel alongside](docs/assets/gif-demo.gif)
+
+| Compose | Run transcript | Session panel | Doctor |
+|---|---|---|---|
+| ![Compose welcome](docs/assets/gif-compose.png) | ![Run transcript with tools, code block and checker](docs/assets/gif-run.png) | ![Session panel: TODO + FILES](docs/assets/gif-session.png) | ![gif doctor checks](docs/assets/gif-doctor.png) |
 
 ---
 
@@ -47,6 +56,7 @@ self-healing ( incl. a *sleep-time consolidation* cycle) · self-improvement
 | 18 | [docs/18-opencode-ui-inspirations.md](docs/18-opencode-ui-inspirations.md) | OpenCode GitHub TUI anatomy (packages/tui) → GIF equivalents: tabs, sidebar TODO/FILES, prompt autocomplete/history, dialogs→pickers, theme |
 | 19 | [docs/19-liquid-model-tests.md](docs/19-liquid-model-tests.md) | Live head-to-head: GIF vs OpenCode with Liquid LFM3-1.7B on demo-fixadd; `edit_file` adoption |
 | 20 | [docs/20-roadmap-improvements.md](docs/20-roadmap-improvements.md) | 0.7.0 hardening batch + prioritized roadmap (approvals UI, streaming, git checkpoints, full eval suite…) |
+| 21 | [docs/21-install-and-run.md](docs/21-install-and-run.md) | Install & run: release binary / `go install` / from source, first-run checklist, config env, updates |
 
 ## Repo layout (target — see 04-lld.md §2)
 
@@ -111,18 +121,30 @@ docs/                  this documentation set
 - [ ] Phases 2–7 (healing L2/L4 experiments, RAG, supervisor/A2A-lite, sleep cycle,
   full ablations) — see docs/10-roadmap-risks-timeline.md
 
-### EOD release quick start (gif 0.2.0)
+## Install & run
+
+**End users (no Go needed):** download the archive for your OS from
+[Releases](https://github.com/KunjShah95/gif/releases), unzip, put `gif`
+(`gif.exe` on Windows) on your PATH. **Go users:**
+`go install github.com/KunjShah95/gif/cmd/gif@latest`. **From source:**
+`git clone` → `go build -o gif ./cmd/gif`. Full guide: [docs/21](docs/21-install-and-run.md).
 
 ```powershell
-go build ./...
-go test ./...                                    # unit + end-to-end harness test
-go run ./cmd/gif eval -tasks evals/tasks         # demo-fixadd PASS (native tools)
-go run ./cmd/gif eval -tasks evals/tasks -mcp    # same task via MCP subprocess
-go run ./cmd/gif providers                       # provider registry (US/China/EU/India/local)
-# Real model — any OpenAI-compatible provider (DeepSeek/Qwen/GLM/Mistral/Gemini/Grok/OpenRouter...):
-$env:DEEPSEEK_API_KEY="..."; go run ./cmd/gif run -provider deepseek -model deepseek-chat -task "Fix the failing tests"
-# TUI (Bubble Tea): compose screen — type / Ctrl+R dictate / Ctrl+T hear it / drop or :attach images
-go run ./cmd/gif run -tui -provider deepseek -model deepseek-chat   # speak the answer: add -speak
+# First run with a local model (free, offline):
+ollama pull qwen3.5-coder:latest
+gif doctor -provider ollama -model qwen3.5-coder:latest   # verify connection/models first
+cd C:\path\to\your-repo
+gif run -tui -provider ollama -model qwen3.5-coder:latest # type task -> Enter -> type next task -> Enter
+# Cloud models: set the provider key env first (docs/17), e.g.
+# $env:DEEPSEEK_API_KEY="..."; gif run -provider deepseek -model deepseek-chat -task "Fix the failing tests"
+```
+
+### Developer quick check
+
+```powershell
+go build ./... && go vet ./... && go test ./...
+gif eval -tasks evals/tasks        # demo-fixadd PASS (add -mcp for MCP subprocess)
+gif providers                      # provider registry (US/China/EU/India/local)
 ```
 
 ## Verify the skeleton

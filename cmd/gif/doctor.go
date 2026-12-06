@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"gif/internal/llm"
+	"github.com/KunjShah95/gif/internal/llm"
 )
 
 type doctorCheck struct {

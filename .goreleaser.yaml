@@ -1,0 +1,37 @@
+# Release packaging: `git tag vX.Y.Z && git push origin vX.Y.Z` builds
+# binaries for Windows/macOS/Linux (see .github/workflows/release.yml).
+version: 2
+project_name: gif
+builds:
+  - main: ./cmd/gif
+    binary: gif
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+checksum:
+  name_template: "checksums.txt"
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"

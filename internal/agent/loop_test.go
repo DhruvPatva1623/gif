@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"gif/internal/llm"
+	"github.com/KunjShah95/gif/internal/llm"
 )
 
 func TestVerifiedStop(t *testing.T) {

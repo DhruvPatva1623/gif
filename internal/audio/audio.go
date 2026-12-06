@@ -23,7 +23,7 @@ import (
 	"strings"
 	"time"
 
-	"gif/internal/llm"
+	"github.com/KunjShah95/gif/internal/llm"
 )
 
 // Client is the voice seam. Speak returns audio bytes + file extension.
