@@ -250,6 +250,11 @@ func (r Registry) search(_ context.Context, query, sub string) (string, error) {
 		if !info.Mode().IsRegular() || info.Size() > 1<<20 {
 			return nil
 		}
+		// Defence in depth: the policy denies direct access to secret-looking
+		// files; a directory walk must not read them either.
+		if guard.IsSecret(info.Name()) {
+			return nil
+		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return nil

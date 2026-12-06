@@ -3,6 +3,8 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -65,6 +67,41 @@ func TestCodeContext(t *testing.T) {
 	got := call(t, r, "code_context", `{"query":"Add sum function"}`)
 	if !strings.Contains(got, "calc.go") || !strings.Contains(got, "func Add") {
 		t.Fatalf("code_context got:\n%s", got)
+	}
+}
+
+func TestSearchSkipsSecretFiles(t *testing.T) {
+	root := t.TempDir()
+	r := Registry{Root: root}
+	// Write secret files directly: write_file correctly refuses them, but a
+	// pre-existing repo may already contain them.
+	secrets := map[string]string{
+		".env":                                "API_TOKEN=leaked-secret-marker\n",
+		".env.production":                     "API_TOKEN=leaked-secret-marker\n",
+		"id_rsa":                              "leaked-secret-marker\n",
+		filepath.Join("nested", "server.pem"): "leaked-secret-marker\n",
+	}
+	for name, body := range secrets {
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := call(t, r, "write_file", `{"path":"app.go","content":"// leaked-secret-marker is only a normal comment\npackage app\n"}`); !strings.Contains(got, "wrote") {
+		t.Fatalf("write_file: %q", got)
+	}
+
+	got := call(t, r, "search", `{"query":"leaked-secret-marker"}`)
+	if !strings.Contains(got, "app.go:1") {
+		t.Fatalf("normal file should still match, got:\n%s", got)
+	}
+	for _, secret := range []string{".env:", ".env.production:", "id_rsa:", "server.pem:"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("search leaked secret file %q:\n%s", secret, got)
+		}
 	}
 }
 
