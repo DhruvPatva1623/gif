@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -55,6 +56,24 @@ func (s *Store) NewRun(task string) (string, error) {
 }
 
 func (s *Store) RunDir(runID string) string { return filepath.Join(s.Root, runID) }
+
+// ValidRunID reports whether id is a safe run identifier. Run ids come from
+// users (-resume, /resume, restore -run), so they must not be able to escape
+// the runs directory via path separators or "..".
+func ValidRunID(id string) bool {
+	if id == "" || len(id) > 128 || strings.Contains(id, "..") {
+		return false
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '-', r == '_', r == '.':
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 // RunInfo is one row of `gif sessions`.
 type RunInfo struct {

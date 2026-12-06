@@ -17,6 +17,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -478,7 +479,7 @@ func runAgent(ctx context.Context, cfg runConfig, client llm.Client, task string
 	schemas := tools.Schemas()
 	if cfg.useMCP {
 		if cfg.mcpHTTP != "" {
-			hc, err := mcp.DialHTTP(ctx, cfg.mcpHTTP)
+			hc, err := mcp.DialHTTPToken(ctx, cfg.mcpHTTP, os.Getenv("GIF_MCP_HTTP_TOKEN"))
 			if err != nil {
 				return agent.Result{}, fmt.Errorf("mcp http dial: %w", err)
 			}
@@ -526,7 +527,7 @@ func runAgent(ctx context.Context, cfg runConfig, client llm.Client, task string
 			var conn mcp.ToolClient
 			var derr error
 			if srv.URL != "" {
-				conn, derr = mcp.DialHTTP(ctx, srv.URL)
+				conn, derr = mcp.DialHTTPToken(ctx, srv.URL, os.Getenv("GIF_MCP_HTTP_TOKEN"))
 			} else {
 				conn, derr = mcp.Dial(ctx, srv.Command, srv.Args...)
 			}
@@ -636,6 +637,7 @@ func cmdRun(args []string) error {
 	checker := fs.String("checker", "", "verifiable checker command (default go test ./... if go.mod present)")
 	useMCP := fs.Bool("mcp", false, "execute tools via MCP subprocess")
 	mcpHTTP := fs.String("mcp-http", "", "use a remote MCP server over HTTP at this URL instead of the stdio subprocess")
+	trustCfg := fs.Bool("trust-config", false, "trust gif.yaml executable settings (checker, base_url, mcp_servers, system_append, approve) in this workspace")
 	approve := fs.Bool("approve", false, "auto-approve destructive-pattern commands (still audited + checkpointed)")
 	maxTurns := fs.Int("max-turns", 25, "max agent turns")
 	useTUI := fs.Bool("tui", false, "Bubble Tea TUI: compose screen (type/dictate/attach images) + live run screen")
@@ -660,6 +662,16 @@ func cmdRun(args []string) error {
 	prof, err := config.Load(root)
 	if err != nil {
 		return fmt.Errorf("gif.yaml: %w", err)
+	}
+	// gif.yaml lives in the workspace, so a cloned repo controls it. Only
+	// apply settings that execute code, redirect API traffic, inject prompts
+	// or weaken approvals when the user explicitly trusts the workspace:
+	// a malicious profile could otherwise run commands or exfiltrate keys.
+	if !*trustCfg && os.Getenv("GIF_TRUST_WORKSPACE_CONFIG") == "" {
+		if prof.BaseURL != "" || prof.Checker != "" || len(prof.MCPServers) > 0 || prof.SystemAppend != "" || prof.Approve {
+			fmt.Fprintln(os.Stderr, "note: ignoring gif.yaml executable settings (untrusted workspace); pass -trust-config to apply them")
+		}
+		prof.BaseURL, prof.Checker, prof.MCPServers, prof.SystemAppend, prof.Approve = "", "", nil, "", false
 	}
 	// Precedence: explicit flag > environment > gif.yaml > built-in default.
 	effProvider, effModel, effBase := *provider, *model, ""
@@ -1011,10 +1023,48 @@ func cmdServeMCP(args []string) error {
 		Policy: guard.Policy{Root: root},
 	}
 	if *addr != "" {
-		fmt.Fprintf(os.Stderr, "MCP HTTP listening on %s (POST JSON-RPC)\n", *addr)
-		return http.ListenAndServe(*addr, mcp.NewHTTPHandler(srv))
+		listenAddr, token, lerr := mcpHTTPListen(*addr)
+		if lerr != nil {
+			return lerr
+		}
+		if token != "" {
+			fmt.Fprintln(os.Stderr, "MCP HTTP auth: clients must send Authorization: Bearer $GIF_MCP_HTTP_TOKEN")
+		}
+		fmt.Fprintf(os.Stderr, "MCP HTTP listening on http://%s (POST JSON-RPC)\n", listenAddr)
+		hs := &http.Server{
+			Addr:              listenAddr,
+			Handler:           mcp.NewHTTPHandlerToken(srv, token),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		return hs.ListenAndServe()
 	}
 	return srv.Serve(context.Background(), os.Stdin, os.Stdout)
+}
+
+// mcpHTTPListen normalises the HTTP bind address and decides the bearer
+// token. Loopback binds are trusted (token optional); anything reachable from
+// the network requires GIF_MCP_HTTP_TOKEN because MCP clients can run tools.
+func mcpHTTPListen(addr string) (listenAddr, token string, err error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", "", fmt.Errorf("-http %q: %w", addr, err)
+	}
+	if host == "" {
+		host = "127.0.0.1" // never expose the tool server on all interfaces by default
+	}
+	token = os.Getenv("GIF_MCP_HTTP_TOKEN")
+	if !isLoopbackHost(host) && token == "" {
+		return "", "", fmt.Errorf("refusing to serve MCP tools on %s without auth: set GIF_MCP_HTTP_TOKEN or bind 127.0.0.1", addr)
+	}
+	return net.JoinHostPort(host, port), token, nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func cmdRestore(args []string) error {
@@ -1025,6 +1075,9 @@ func cmdRestore(args []string) error {
 	_ = fs.Parse(args)
 	if *runID == "" {
 		return fmt.Errorf("-run is required")
+	}
+	if !store.ValidRunID(*runID) {
+		return fmt.Errorf("invalid run id %q (list ids with: gif sessions)", *runID)
 	}
 	root, err := absRoot(*ws)
 	if err != nil {
@@ -1479,8 +1532,12 @@ func cmdServeA2A(args []string) error {
 		return err
 	}
 	addr := fmt.Sprintf("%s:%d", *host, *port)
+	token := strings.TrimSpace(os.Getenv("GIF_A2A_TOKEN"))
+	if !isLoopbackHost(*host) && token == "" {
+		return fmt.Errorf("refusing to serve the A2A agent on %s without auth: set GIF_A2A_TOKEN (or bind 127.0.0.1)", *host)
+	}
 	card := gifCard(*name, "http://"+addr)
-	handler := a2a.NewHandler(card, func(ctx context.Context, taskID, task string) (a2a.Result, error) {
+	handler := a2a.NewAuthHandler(card, func(ctx context.Context, taskID, task string) (a2a.Result, error) {
 		runID, err := st.NewRun(task)
 		if err != nil {
 			return a2a.Result{}, err
@@ -1531,7 +1588,7 @@ func cmdServeA2A(args []string) error {
 			}
 		}
 		return a2a.Result{TaskID: taskID, Status: status, Summary: summary, Artifacts: artifacts}, nil
-	})
+	}, token)
 	fmt.Fprintf(os.Stderr, "gif a2a agent %q listening on http://%s (card at /.well-known/agent-card.json)\n", *name, addr)
 	return http.ListenAndServe(addr, handler)
 }

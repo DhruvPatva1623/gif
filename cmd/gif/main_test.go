@@ -11,6 +11,32 @@ import (
 	"github.com/KunjShah95/gif/internal/store"
 )
 
+func TestLoadResumeRejectsPathTraversal(t *testing.T) {
+	for _, id := range []string{"../..", `..\..\x`, "a/b"} {
+		if _, _, err := loadResume(t.TempDir(), id); err == nil {
+			t.Errorf("loadResume(%q) accepted a path-traversal id", id)
+		}
+	}
+}
+
+func TestMCPHTTPListenDefaultsToLoopback(t *testing.T) {
+	t.Setenv("GIF_MCP_HTTP_TOKEN", "")
+	addr, token, err := mcpHTTPListen(":8765")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if addr != "127.0.0.1:8765" || token != "" {
+		t.Fatalf("addr=%q token=%q", addr, token)
+	}
+	if _, _, err := mcpHTTPListen("0.0.0.0:8765"); err == nil {
+		t.Fatal("public bind without a token should be refused")
+	}
+	t.Setenv("GIF_MCP_HTTP_TOKEN", "s3cret")
+	if _, token, err := mcpHTTPListen("0.0.0.0:8765"); err != nil || token != "s3cret" {
+		t.Fatalf("public bind with token: token=%q err=%v", token, err)
+	}
+}
+
 // Permanent end-to-end harness test: scripted fake LLM fixes the buggy
 // demo repo through policy-gated tools, checker (go test ./...) verifies.
 func TestEvalDemoFixadd(t *testing.T) {

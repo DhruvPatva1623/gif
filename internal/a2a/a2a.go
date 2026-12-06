@@ -8,10 +8,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -75,6 +77,9 @@ func Delegate(ctx context.Context, baseURL, taskID, task string) (Result, error)
 		return Result{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if tok := authToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 	resp, err := (&http.Client{}).Do(req)
 	if err != nil {
 		return Result{}, fmt.Errorf("delegate to %s: %w", url, err)
@@ -92,6 +97,36 @@ func Delegate(ctx context.Context, baseURL, taskID, task string) (Result, error)
 }
 
 type HandlerFunc func(ctx context.Context, taskID, task string) (Result, error)
+
+// authToken is the bearer token sent by clients and required by servers, from
+// GIF_A2A_TOKEN. Loopback servers work without it.
+func authToken() string { return strings.TrimSpace(os.Getenv("GIF_A2A_TOKEN")) }
+
+func authorized(r *http.Request, token string) bool {
+	const prefix = "Bearer "
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, prefix) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, prefix)), []byte(token)) == 1
+}
+
+// NewAuthHandler is NewHandler guarded by a bearer token. An empty token
+// leaves the handler unauthenticated (loopback use).
+func NewAuthHandler(card Card, fn HandlerFunc, token string) http.Handler {
+	inner := NewHandler(card, fn)
+	if token == "" {
+		return inner
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !authorized(r, token) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="gif-a2a"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		inner.ServeHTTP(w, r)
+	})
+}
 
 // NewHandler serves the Agent Card and /tasks delegation endpoint.
 func NewHandler(card Card, fn HandlerFunc) http.Handler {
@@ -191,6 +226,9 @@ func DelegateStream(ctx context.Context, baseURL, taskID, task string, onEvent f
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
+	if tok := authToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 	resp, err := (&http.Client{}).Do(req)
 	if err != nil {
 		return Result{}, fmt.Errorf("delegate stream to %s: %w", url, err)

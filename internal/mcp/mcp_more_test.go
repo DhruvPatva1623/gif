@@ -98,6 +98,54 @@ func TestHTTPTransportRoundtrip(t *testing.T) {
 	}
 }
 
+func TestHTTPHandlerRequiresTokenAndLoopbackOrigin(t *testing.T) {
+	hs := httptest.NewServer(NewHTTPHandlerToken(newTestServer(t), "s3cret"))
+	defer hs.Close()
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+	post := func(token, origin string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, hs.URL, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return resp
+	}
+	if got := post("", "").StatusCode; got != http.StatusUnauthorized {
+		t.Fatalf("no token: status %d", got)
+	}
+	if got := post("wrong", "").StatusCode; got != http.StatusUnauthorized {
+		t.Fatalf("wrong token: status %d", got)
+	}
+	// DNS-rebinding shape: a valid token but a foreign browser Origin.
+	if got := post("s3cret", "http://evil.example").StatusCode; got != http.StatusForbidden {
+		t.Fatalf("foreign origin: status %d", got)
+	}
+	if got := post("s3cret", "http://localhost:3000").StatusCode; got != http.StatusOK {
+		t.Fatalf("loopback origin + token: status %d", got)
+	}
+	// The authenticated HTTP client sends the token end to end.
+	c, err := DialHTTPToken(context.Background(), hs.URL, "s3cret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.ListTools(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHTTPHandlerRejectsGET(t *testing.T) {
 	hs := httptest.NewServer(NewHTTPHandler(newTestServer(t)))
 	defer hs.Close()

@@ -8,10 +8,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"strings"
 	"sync"
@@ -135,12 +137,52 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 // because this server never initiates messages.
 type HTTPHandler struct {
 	Server *Server
+	// Token, when non-empty, requires "Authorization: Bearer <Token>" on
+	// every request. Set it whenever the listener is reachable beyond
+	// loopback: the MCP surface can read/write the workspace and run commands.
+	Token string
 }
 
 // NewHTTPHandler wraps a Server as an http.Handler for `serve-mcp -http`.
 func NewHTTPHandler(s *Server) http.Handler { return &HTTPHandler{Server: s} }
 
+// NewHTTPHandlerToken is NewHTTPHandler with bearer-token authentication.
+func NewHTTPHandlerToken(s *Server, token string) http.Handler {
+	return &HTTPHandler{Server: s, Token: token}
+}
+
+// loopbackOrigin reports whether a browser Origin header names the local
+// machine. Anything else is rejected to stop DNS-rebinding attacks against a
+// local MCP server (the MCP spec requires Origin validation).
+func loopbackOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	switch u.Hostname() {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
+}
+
 func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if origin := r.Header.Get("Origin"); origin != "" && !loopbackOrigin(origin) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	if h.Token != "" {
+		const prefix = "Bearer "
+		auth := r.Header.Get("Authorization")
+		got := strings.TrimPrefix(auth, prefix)
+		if !strings.HasPrefix(auth, prefix) ||
+			subtle.ConstantTimeCompare([]byte(got), []byte(h.Token)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="gif-mcp"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "MCP streamable HTTP accepts POST only", http.StatusMethodNotAllowed)
@@ -307,15 +349,21 @@ func (c *Client) Close() error {
 // HTTPClient talks to a remote MCP server over streamable HTTP. It supports
 // the same ListTools/ToolFunc surface as the stdio Client.
 type HTTPClient struct {
-	URL  string
-	HTTP *http.Client
-	next int
-	mu   sync.Mutex
+	URL   string
+	Token string // bearer token sent as Authorization, when set
+	HTTP  *http.Client
+	next  int
+	mu    sync.Mutex
 }
 
 // DialHTTP connects to an MCP HTTP endpoint and performs initialize.
 func DialHTTP(ctx context.Context, url string) (*HTTPClient, error) {
-	c := &HTTPClient{URL: strings.TrimRight(url, "/"), next: 1}
+	return DialHTTPToken(ctx, url, "")
+}
+
+// DialHTTPToken is DialHTTP with a bearer token (GIF_MCP_HTTP_TOKEN).
+func DialHTTPToken(ctx context.Context, url, token string) (*HTTPClient, error) {
+	c := &HTTPClient{URL: strings.TrimRight(url, "/"), Token: token, next: 1}
 	if _, err := c.callCtx(ctx, "initialize", map[string]any{}); err != nil {
 		return nil, fmt.Errorf("mcp initialize: %w", err)
 	}
@@ -341,6 +389,9 @@ func (c *HTTPClient) callCtx(ctx context.Context, method string, params any) (js
 	}
 	hreq.Header.Set("Content-Type", "application/json")
 	hreq.Header.Set("Accept", "application/json, text/event-stream")
+	if c.Token != "" {
+		hreq.Header.Set("Authorization", "Bearer "+c.Token)
+	}
 	hc := c.HTTP
 	if hc == nil {
 		hc = &http.Client{}
