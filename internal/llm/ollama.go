@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -34,10 +35,14 @@ type oaMsg struct {
 	Images  []string `json:"images,omitempty"`
 }
 
-func (c *OllamaClient) Complete(ctx context.Context, req Request) (Response, error) {
-	if c.Model == "" {
-		return Response{}, fmt.Errorf("ollama: no model configured (gif models -provider ollama)")
-	}
+type ollamaToolCall struct {
+	Function struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	} `json:"function"`
+}
+
+func (c *OllamaClient) payload(req Request, stream bool) ([]byte, error) {
 	msgs := []oaMsg{{Role: "system", Content: req.System}}
 	for _, m := range req.Messages {
 		om := oaMsg{Role: m.Role, Content: m.Content}
@@ -49,7 +54,7 @@ func (c *OllamaClient) Complete(ctx context.Context, req Request) (Response, err
 	body := map[string]any{
 		"model":    c.Model,
 		"messages": msgs,
-		"stream":   false,
+		"stream":   stream,
 		"options":  map[string]any{"temperature": 0},
 	}
 	if len(req.Tools) > 0 {
@@ -66,17 +71,38 @@ func (c *OllamaClient) Complete(ctx context.Context, req Request) (Response, err
 		}
 		body["tools"] = tools
 	}
-	payload, _ := json.Marshal(body)
+	return json.Marshal(body)
+}
+
+func (c *OllamaClient) post(ctx context.Context, req Request, stream bool) (*http.Response, error) {
+	if c.Model == "" {
+		return nil, fmt.Errorf("ollama: no model configured (gif models -provider ollama)")
+	}
+	payload, err := c.payload(req, stream)
+	if err != nil {
+		return nil, err
+	}
 	hctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
 	httpReq, err := http.NewRequestWithContext(hctx, "POST", c.nativeBase()+"/api/chat", bytes.NewReader(payload))
 	if err != nil {
-		return Response{}, err
+		cancel()
+		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	resp, err := (&http.Client{}).Do(httpReq)
 	if err != nil {
-		return Response{}, fmt.Errorf("ollama chat %s: %w (is `ollama serve` running?)", c.nativeBase(), err)
+		cancel()
+		return nil, fmt.Errorf("ollama chat %s: %w (is `ollama serve` running?)", c.nativeBase(), err)
+	}
+	// Keep the timeout alive for the body, then release it on close.
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+	return resp, nil
+}
+
+func (c *OllamaClient) Complete(ctx context.Context, req Request) (Response, error) {
+	resp, err := c.post(ctx, req, false)
+	if err != nil {
+		return Response{}, err
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
@@ -85,13 +111,8 @@ func (c *OllamaClient) Complete(ctx context.Context, req Request) (Response, err
 	}
 	var parsed struct {
 		Message struct {
-			Content   string `json:"content"`
-			ToolCalls []struct {
-				Function struct {
-					Name      string          `json:"name"`
-					Arguments json.RawMessage `json:"arguments"`
-				} `json:"function"`
-			} `json:"tool_calls"`
+			Content   string           `json:"content"`
+			ToolCalls []ollamaToolCall `json:"tool_calls"`
 		} `json:"message"`
 		PromptEvalCount int `json:"prompt_eval_count"`
 		EvalCount       int `json:"eval_count"`
@@ -114,4 +135,61 @@ func (c *OllamaClient) Complete(ctx context.Context, req Request) (Response, err
 		out.ToolCalls = append(out.ToolCalls, ToolCall{Name: tc.Function.Name, Args: args})
 	}
 	return out, nil
+}
+
+// CompleteStream consumes Ollama's NDJSON stream, forwarding content chunks
+// to onDelta and returning the assembled turn (usage from the final chunk).
+func (c *OllamaClient) CompleteStream(ctx context.Context, req Request, onDelta func(string)) (Response, error) {
+	resp, err := c.post(ctx, req, true)
+	if err != nil {
+		return Response{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		raw, _ := io.ReadAll(resp.Body)
+		return Response{}, fmt.Errorf("ollama http %d: %s", resp.StatusCode, capStr(string(raw), 500))
+	}
+	var text strings.Builder
+	var calls []ToolCall
+	var usage Usage
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var chunk struct {
+			Message struct {
+				Content   string           `json:"content"`
+				ToolCalls []ollamaToolCall `json:"tool_calls"`
+			} `json:"message"`
+			Done            bool `json:"done"`
+			PromptEvalCount int  `json:"prompt_eval_count"`
+			EvalCount       int  `json:"eval_count"`
+		}
+		if err := json.Unmarshal([]byte(line), &chunk); err != nil {
+			continue
+		}
+		if chunk.Message.Content != "" {
+			text.WriteString(chunk.Message.Content)
+			if onDelta != nil {
+				onDelta(chunk.Message.Content)
+			}
+		}
+		for _, tc := range chunk.Message.ToolCalls {
+			args := tc.Function.Arguments
+			if len(args) == 0 {
+				args = json.RawMessage(`{}`)
+			}
+			calls = append(calls, ToolCall{Name: tc.Function.Name, Args: args})
+		}
+		if chunk.Done {
+			usage = Usage{TokensIn: chunk.PromptEvalCount, TokensOut: chunk.EvalCount}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return Response{}, fmt.Errorf("ollama stream: %w", err)
+	}
+	return Response{Text: text.String(), ToolCalls: calls, Usage: usage}, nil
 }

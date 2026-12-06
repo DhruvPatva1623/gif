@@ -1,0 +1,192 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"github.com/KunjShah95/gif/internal/guard"
+	"github.com/KunjShah95/gif/internal/heal"
+	"github.com/KunjShah95/gif/internal/llm"
+	"github.com/KunjShah95/gif/internal/store"
+)
+
+// Eval harness v2 (docs/25): runs land in the ORIGIN workspace store (not a
+// throwaway temp dir) so sleep consolidation can learn from eval failures,
+// lessons inject into eval runs, and outcomes reinforce/decay lessons.
+// Ablations (heal|retry|loopblock|detail|memory|rag) measure each layer.
+
+type evalOptions struct {
+	useMCP     bool
+	keep       bool
+	realEval   bool // ignore scripts; use the shared real/fake client
+	fake       bool
+	provider   string
+	model      string
+	ablate     map[string]bool
+	maxUSD     float64
+	originRoot string
+	st         *store.Store
+	client     llm.Client
+}
+
+type evalResult struct {
+	ID          string  `json:"id"`
+	Pass        bool    `json:"pass"`
+	Status      string  `json:"status"`
+	Turns       int     `json:"turns"`
+	TokensIn    int     `json:"tokens_in"`
+	TokensOut   int     `json:"tokens_out"`
+	CostUSD     float64 `json:"cost_usd_est"`
+	DurationSec float64 `json:"duration_s"`
+	RunID       string  `json:"run_id"`
+	Err         string  `json:"error,omitempty"`
+}
+
+func evalOneFull(id, taskDir string, opts evalOptions) evalResult {
+	res := evalResult{ID: id}
+	meta := parseTaskYAML(filepath.Join(taskDir, "task.yaml"))
+	goal := meta["goal"]
+	if goal == "" {
+		goal = meta["task"]
+	}
+	checkerCmd := meta["checker"]
+	if checkerCmd == "" {
+		checkerCmd = "go test ./..."
+	}
+	maxTurns := 15
+	if v, err := strconv.Atoi(meta["max_turns"]); err == nil && v > 0 {
+		maxTurns = v
+	}
+	taskMaxUSD := opts.maxUSD
+	if v, err := strconv.ParseFloat(meta["max_usd"], 64); err == nil && v > 0 {
+		taskMaxUSD = v
+	}
+
+	work, err := os.MkdirTemp("", "gif-eval-"+id+"-*")
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	if !opts.keep {
+		defer os.RemoveAll(work)
+	}
+	repoSrc := filepath.Join(taskDir, "repo")
+	if _, err := os.Stat(repoSrc); err != nil {
+		res.Err = fmt.Sprintf("missing repo/: %v", err)
+		return res
+	}
+	if err := heal.CopyTree(repoSrc, work, nil); err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	root, _ := absRoot(work)
+	origin := opts.originRoot
+	st := opts.st
+	if st == nil {
+		st, err = store.Open(root)
+		if err != nil {
+			res.Err = err.Error()
+			return res
+		}
+		origin = root
+	}
+
+	runID, err := st.NewRun(goal)
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	res.RunID = runID
+
+	var client llm.Client
+	switch {
+	case opts.realEval || opts.fake:
+		client = opts.client
+		if client == nil {
+			client, err = buildClient(opts.provider, opts.model, opts.fake, "", "")
+			if err != nil {
+				res.Err = err.Error()
+				return res
+			}
+		}
+	default:
+		scriptPath := filepath.Join(taskDir, meta["script"])
+		if meta["script"] == "" {
+			scriptPath = filepath.Join(taskDir, "script.json")
+		}
+		if _, serr := os.Stat(scriptPath); serr == nil {
+			client, err = loadScript(scriptPath)
+			if err != nil {
+				res.Err = err.Error()
+				return res
+			}
+		} else {
+			client = &llm.Fake{Script: []llm.Response{{Text: "fake: no script, claiming done"}}}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	cfg := runConfig{
+		root: root, st: st, runID: runID,
+		policy:       guard.Policy{Root: root},
+		checker:      checkerCmd,
+		useMCP:       opts.useMCP,
+		maxTurns:     maxTurns,
+		systemAppend: heal.ContextText(origin, goal),
+	}
+	applyAblate(&cfg, opts.ablate, taskMaxUSD)
+
+	start := time.Now()
+	agentRes, err := runAgent(ctx, cfg, client, goal)
+	res.DurationSec = time.Since(start).Seconds()
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	res.Turns = agentRes.Turns
+	res.Status = string(agentRes.Status)
+	_ = st.Event(runID, "finished", map[string]any{"status": string(agentRes.Status), "turns": agentRes.Turns, "note": agentRes.Note})
+	_ = heal.TrackOutcome(origin, runID)
+
+	// Metrics from the transcript (tokens + reported cost).
+	if events, rerr := st.ReadEvents(runID); rerr == nil {
+		for _, ev := range events {
+			if ev.Kind != "llm" {
+				continue
+			}
+			res.TokensIn += numVal(ev.Payload["tokens_in"])
+			res.TokensOut += numVal(ev.Payload["tokens_out"])
+			if c, ok := ev.Payload["cost_usd"].(float64); ok {
+				res.CostUSD += c
+			}
+		}
+	}
+	if res.CostUSD == 0 && opts.realEval && (res.TokensIn+res.TokensOut) > 0 {
+		if info, ok := llm.CatalogLookup(providerName(opts.provider), modelName(opts.model)); ok {
+			res.CostUSD = float64(res.TokensIn)/1e6*info.CostIn + float64(res.TokensOut)/1e6*info.CostOut
+		}
+	}
+
+	res.Pass = verifier(root, checkerCmd, st, runID)(ctx)
+	if res.Pass {
+		res.Status = string(agentRes.Status)
+	}
+	return res
+}
+
+func numVal(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	}
+	return 0
+}

@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -40,9 +41,10 @@ import (
 	"github.com/KunjShah95/gif/internal/store"
 	"github.com/KunjShah95/gif/internal/tools"
 	"github.com/KunjShah95/gif/internal/tui"
+	"github.com/KunjShah95/gif/internal/worktree"
 )
 
-const version = "gif 0.8.0"
+const version = "gif 0.9.0"
 
 var stdinReader = bufio.NewReader(os.Stdin)
 
@@ -65,6 +67,8 @@ func main() {
 		err = cmdSessions(os.Args[2:])
 	case "privacy":
 		err = cmdPrivacy(os.Args[2:])
+	case "update":
+		err = cmdUpdate(os.Args[2:])
 	case "providers":
 		err = cmdProviders(os.Args[2:])
 	case "models":
@@ -112,6 +116,7 @@ Usage:
   gif restore [-workspace DIR] -run RUNID -seq N
   gif sessions [-workspace DIR] [-json]   list past runs (all local, resumable)
   gif privacy [-workspace DIR]           show where data is stored and what leaves the device
+  gif update [-check]                   check GitHub releases for a newer gif
   gif providers                     list LLM providers (OpenAI-compatible)
   gif models [-provider NAME]       list models from a provider (Ollama: local tags)
   gif doctor [-provider NAME -model ID -workspace DIR]
@@ -170,7 +175,8 @@ func gated(runID string, st *store.Store, pol guard.Policy, root string, prompt 
 				return "policy: human denied this action. Choose a different approach.", nil
 			}
 		}
-		if tools.Mutating(call.Name) {
+		needsCheckpoint := tools.Mutating(call.Name) || (pol.ExtraTools[call.Name] && looksMutating(call.Name))
+		if needsCheckpoint {
 			seq++
 			dest := st.CheckpointDir(runID, seq)
 			if err := heal.Snapshot(root, dest); err != nil {
@@ -179,7 +185,7 @@ func gated(runID string, st *store.Store, pol guard.Policy, root string, prompt 
 			_ = st.Event(runID, "heal", map[string]any{"action": "checkpoint", "seq": seq, "tool": call.Name})
 		}
 		out, err := exec(ctx, call)
-		if err != nil && !tools.Mutating(call.Name) {
+		if err != nil && !needsCheckpoint {
 			_ = st.Event(runID, "heal", map[string]any{"action": "retry_once", "tool": call.Name, "error": err.Error()})
 			if out2, err2 := exec(ctx, call); err2 == nil {
 				out, err = out2, nil
@@ -187,6 +193,18 @@ func gated(runID string, st *store.Store, pol guard.Policy, root string, prompt 
 		}
 		return out, err
 	}
+}
+
+// looksMutating classifies an external MCP tool by name so plugin tools get a
+// checkpoint before likely writes (their schemas are opaque to us).
+func looksMutating(name string) bool {
+	l := strings.ToLower(name)
+	for _, w := range []string{"write", "edit", "create", "delete", "remove", "move", "rename", "run", "exec", "command", "patch", "update", "insert", "apply", "push", "deploy"} {
+		if strings.Contains(l, w) {
+			return true
+		}
+	}
+	return false
 }
 
 func verifier(root, checker string, st *store.Store, runID string) agent.Verify {
@@ -262,6 +280,43 @@ func contextTokenBudget(fallback int) int {
 		return fallback
 	}
 	return 100000
+}
+
+// maxUSDBudget reads GIF_MAX_USD (0 = off).
+func maxUSDBudget() float64 {
+	if v := os.Getenv("GIF_MAX_USD"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
+		}
+	}
+	return 0
+}
+
+// parseAblate parses the -ablate flag list (heal,retry,loopblock,detail,memory,rag).
+func parseAblate(s string) map[string]bool {
+	valid := map[string]bool{"heal": true, "retry": true, "loopblock": true, "detail": true, "memory": true, "rag": true}
+	out := map[string]bool{}
+	for _, part := range strings.Split(s, ",") {
+		p := strings.ToLower(strings.TrimSpace(part))
+		if p == "" {
+			continue
+		}
+		if !valid[p] {
+			fmt.Fprintf(os.Stderr, "warning: unknown ablation %q (valid: heal,retry,loopblock,detail,memory,rag)\n", p)
+			continue
+		}
+		out[p] = true
+	}
+	return out
+}
+
+func applyAblate(cfg *runConfig, ablate map[string]bool, maxUSD float64) {
+	cfg.noRetry = ablate["heal"] || ablate["retry"]
+	cfg.noLoopBlock = ablate["heal"] || ablate["loopblock"]
+	cfg.noDetail = ablate["detail"]
+	cfg.noMemory = ablate["memory"]
+	cfg.noRAG = ablate["rag"]
+	cfg.maxUSD = maxUSD
 }
 
 func providerName(flagVal string) string {
@@ -396,6 +451,8 @@ type runConfig struct {
 	policy           guard.Policy
 	checker          string
 	useMCP           bool
+	mcpHTTP          string
+	mcpServers       []config.MCPServer
 	maxTurns         int
 	images           []llm.Image
 	prompt           bool
@@ -405,6 +462,9 @@ type runConfig struct {
 	maxContextTokens int
 	onDelta          func(turn int, text string) // stream fragments to the TUI
 	approveFn        func(tool, reason, args string) bool
+	// Ablations + cost budget (eval harness, docs/25)
+	noRetry, noLoopBlock, noDetail, noMemory, noRAG bool
+	maxUSD                                          float64
 }
 
 func runAgent(ctx context.Context, cfg runConfig, client llm.Client, task string) (agent.Result, error) {
@@ -417,30 +477,135 @@ func runAgent(ctx context.Context, cfg runConfig, client llm.Client, task string
 	var execFn agent.ToolFunc = reg.Call
 	schemas := tools.Schemas()
 	if cfg.useMCP {
-		exe, err := os.Executable()
-		if err != nil {
-			return agent.Result{}, err
+		if cfg.mcpHTTP != "" {
+			hc, err := mcp.DialHTTP(ctx, cfg.mcpHTTP)
+			if err != nil {
+				return agent.Result{}, fmt.Errorf("mcp http dial: %w", err)
+			}
+			defer hc.Close()
+			listed, err := hc.ListTools(ctx)
+			if err != nil {
+				return agent.Result{}, err
+			}
+			schemas = listed
+			execFn = hc.ToolFunc()
+		} else {
+			exe, err := os.Executable()
+			if err != nil {
+				return agent.Result{}, err
+			}
+			mc, err := mcp.Dial(ctx, exe, "serve-mcp", "-workspace", cfg.root)
+			if err != nil {
+				return agent.Result{}, fmt.Errorf("mcp dial: %w", err)
+			}
+			defer mc.Close()
+			listed, err := mc.ListTools(ctx)
+			if err != nil {
+				return agent.Result{}, err
+			}
+			schemas = listed
+			execFn = mc.ToolFunc()
 		}
-		mc, err := mcp.Dial(ctx, exe, "serve-mcp", "-workspace", cfg.root)
-		if err != nil {
-			return agent.Result{}, fmt.Errorf("mcp dial: %w", err)
+	}
+	// External MCP servers from gif.yaml ("plugin slots"): connect, merge
+	// their tools, and route calls by name. Native tools win name clashes.
+	pluginTools := map[string]bool{}
+	route := map[string]agent.ToolFunc{}
+	if len(cfg.mcpServers) > 0 {
+		var conns []mcp.ToolClient
+		defer func() {
+			for _, c := range conns {
+				_ = c.Close()
+			}
+		}()
+		taken := map[string]bool{}
+		for _, s := range schemas {
+			taken[s.Name] = true
 		}
-		defer mc.Close()
-		listed, err := mc.ListTools(ctx)
-		if err != nil {
-			return agent.Result{}, err
+		for _, srv := range cfg.mcpServers {
+			var conn mcp.ToolClient
+			var derr error
+			if srv.URL != "" {
+				conn, derr = mcp.DialHTTP(ctx, srv.URL)
+			} else {
+				conn, derr = mcp.Dial(ctx, srv.Command, srv.Args...)
+			}
+			if derr != nil {
+				fmt.Fprintf(os.Stderr, "warning: plugin MCP server %q unavailable: %v\n", srv.Name, derr)
+				continue
+			}
+			conns = append(conns, conn)
+			listed, lerr := conn.ListTools(ctx)
+			if lerr != nil {
+				fmt.Fprintf(os.Stderr, "warning: plugin MCP server %q tools/list failed: %v\n", srv.Name, lerr)
+				continue
+			}
+			tf := conn.ToolFunc()
+			for _, tool := range listed {
+				name := tool.Name
+				if taken[name] {
+					name = srv.Name + "__" + tool.Name
+				}
+				if taken[name] {
+					continue
+				}
+				taken[name] = true
+				pluginTools[name] = true
+				schemas = append(schemas, llm.ToolSchema{
+					Name:        name,
+					Description: tool.Description + " (MCP plugin: " + srv.Name + ")",
+					Parameters:  tool.Parameters,
+				})
+				// The advertised name may be prefixed; the server knows the
+				// original tool name, so map it back on the way out.
+				orig, callFn := tool.Name, tf
+				route[name] = func(ctx context.Context, tc llm.ToolCall) (string, error) {
+					tc.Name = orig
+					return callFn(ctx, tc)
+				}
+			}
 		}
-		schemas = listed
-		execFn = mc.ToolFunc()
+	}
+	if len(route) > 0 {
+		base := execFn
+		execFn = func(ctx context.Context, call llm.ToolCall) (string, error) {
+			if f, ok := route[call.Name]; ok {
+				return f(ctx, call)
+			}
+			return base(ctx, call)
+		}
+	}
+	if cfg.noRAG {
+		inner := execFn
+		execFn = func(ctx context.Context, call llm.ToolCall) (string, error) {
+			if call.Name == "code_context" {
+				return "", fmt.Errorf("code_context disabled by ablation (no-rag)")
+			}
+			return inner(ctx, call)
+		}
+	}
+	sysApp := cfg.systemAppend
+	if cfg.noMemory {
+		sysApp = ""
+	}
+	pol := cfg.policy
+	if len(pluginTools) > 0 {
+		pol.ExtraTools = map[string]bool{}
+		for n := range pluginTools {
+			pol.ExtraTools[n] = true
+		}
 	}
 	opts := agent.Options{
 		Tools:            schemas,
 		Images:           cfg.images,
-		SystemAppend:     cfg.systemAppend,
+		SystemAppend:     sysApp,
 		History:          cfg.history,
 		MaxContextTokens: cfg.maxContextTokens,
+		NoRetry:          cfg.noRetry,
+		NoLoopBlock:      cfg.noLoopBlock,
+		NoDetail:         cfg.noDetail,
 		OnDelta:          cfg.onDelta,
-		Tool:             gated(cfg.runID, cfg.st, cfg.policy, cfg.root, cfg.prompt, cfg.approveFn, execFn),
+		Tool:             gated(cfg.runID, cfg.st, pol, cfg.root, cfg.prompt, cfg.approveFn, execFn),
 		VerifyDetail:     verifierWithDetail(cfg.root, cfg.checker, cfg.st, cfg.runID),
 		CheckAfterTurns:  true,
 		OnEvent: func(kind string, p map[string]any) {
@@ -457,7 +622,7 @@ func runAgent(ctx context.Context, cfg runConfig, client llm.Client, task string
 			}
 		},
 	}
-	return agent.RunWithOptions(ctx, client, task, agent.Budget{MaxTurns: cfg.maxTurns}, opts)
+	return agent.RunWithOptions(ctx, client, task, agent.Budget{MaxTurns: cfg.maxTurns, MaxCostUSD: cfg.maxUSD}, opts)
 }
 
 func cmdRun(args []string) error {
@@ -470,10 +635,13 @@ func cmdRun(args []string) error {
 	provider := fs.String("provider", "", "LLM provider: openai|openrouter|anthropic|google|xai|mistral|deepseek|qwen|glm|kimi|sarvam|ollama|custom (or GIF_PROVIDER)")
 	checker := fs.String("checker", "", "verifiable checker command (default go test ./... if go.mod present)")
 	useMCP := fs.Bool("mcp", false, "execute tools via MCP subprocess")
+	mcpHTTP := fs.String("mcp-http", "", "use a remote MCP server over HTTP at this URL instead of the stdio subprocess")
 	approve := fs.Bool("approve", false, "auto-approve destructive-pattern commands (still audited + checkpointed)")
 	maxTurns := fs.Int("max-turns", 25, "max agent turns")
 	useTUI := fs.Bool("tui", false, "Bubble Tea TUI: compose screen (type/dictate/attach images) + live run screen")
-	planFlag := fs.Bool("plan", false, "plan-and-execute: planner splits task into steps, each run as a worker brief (not with -tui)")
+	planFlag := fs.Bool("plan", false, "plan-and-execute: planner splits task into steps, each run as a worker brief")
+	ablateF := fs.String("ablate", "", "ablation experiments (comma list): heal,retry,loopblock,detail,memory,rag")
+	maxUSDF := fs.Float64("max-usd", maxUSDBudget(), "max estimated USD spend per run (0 = off; GIF_MAX_USD env)")
 	speak := fs.Bool("speak", false, "speak the final answer aloud (TTS)")
 	voice := fs.Bool("voice", false, "dictate the task by microphone (STT) instead of typing")
 	resume := fs.String("resume", "", "resume a past run id (see gif sessions): loads its local transcript as history")
@@ -482,6 +650,9 @@ func cmdRun(args []string) error {
 	_ = fs.Parse(args)
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if *mcpHTTP != "" {
+		*useMCP = true
+	}
 	root, err := absRoot(*ws)
 	if err != nil {
 		return err
@@ -580,7 +751,7 @@ func cmdRun(args []string) error {
 		}
 	}
 	if strings.TrimSpace(*task) == "" && !*useTUI && !*voice {
-		return cmdRepl(root, effProvider, effModel, *fake, *script, effChecker, *useMCP, effApprove, effMaxTurns, *speak, imagePaths, effBase, prof.ContextTokens)
+		return cmdRepl(root, effProvider, effModel, *fake, *script, effChecker, *useMCP, effApprove, effMaxTurns, *speak, imagePaths, effBase, prof.ContextTokens, parseAblate(*ablateF), *maxUSDF, *mcpHTTP, prof.MCPServers)
 	}
 	if strings.TrimSpace(*task) == "" && !*useTUI {
 		// -voice already filled the task above; reaching here means no
@@ -619,6 +790,8 @@ func cmdRun(args []string) error {
 		policy:           guard.Policy{Root: root, ApproveDestructive: effApprove},
 		checker:          effChecker,
 		useMCP:           *useMCP,
+		mcpHTTP:          *mcpHTTP,
+		mcpServers:       prof.MCPServers,
 		maxTurns:         effMaxTurns,
 		images:           images,
 		prompt:           !*useTUI,
@@ -626,9 +799,7 @@ func cmdRun(args []string) error {
 		history:          resumeHistory,
 		maxContextTokens: contextTokenBudget(prof.ContextTokens),
 	}
-	if *planFlag && *useTUI {
-		return fmt.Errorf("-plan is not supported with -tui yet (use REPL/plain mode)")
-	}
+	applyAblate(&cfg, parseAblate(*ablateF), *maxUSDF)
 	var res agent.Result
 	if *useTUI {
 		// Persistent session: ONE program whose Task box never disappears.
@@ -706,6 +877,7 @@ func cmdRun(args []string) error {
 				r, e = runAgent(rctx, cfg2, client, task)
 			}
 			_ = st.Event(runID2, "finished", map[string]any{"status": string(r.Status), "turns": r.Turns, "note": r.Note})
+			_ = heal.TrackOutcome(root, runID2)
 			mu.Lock()
 			lastRes, ranAny = r, true
 			mu.Unlock()
@@ -736,7 +908,7 @@ func cmdRun(args []string) error {
 		}
 		defer func() { st.Tap = nil }()
 		cs := &commands.State{Provider: provInfo, Model: modelInfo, MCP: *useMCP, Speak: *speak,
-			Task: *task, Workspace: root, Files: workspaceFiles(root), Images: append([]string{}, imagePaths...)}
+			Plan: *planFlag, Task: *task, Workspace: root, Files: workspaceFiles(root), Images: append([]string{}, imagePaths...)}
 		if effProvider == "" {
 			tui.ApplyPrefs(cs)
 			if cs.Provider == "" {
@@ -787,6 +959,7 @@ func cmdRun(args []string) error {
 		return err
 	}
 	_ = st.Event(runID, "finished", map[string]any{"status": string(res.Status), "turns": res.Turns, "note": res.Note})
+	_ = heal.TrackOutcome(root, runID)
 	fmt.Printf("status=%s turns=%d run_id=%s\n", res.Status, res.Turns, runID)
 	if res.Final != "" {
 		fmt.Printf("final: %s\n", res.Final)
@@ -807,6 +980,7 @@ func cmdRun(args []string) error {
 func cmdServeMCP(args []string) error {
 	fs := flag.NewFlagSet("serve-mcp", flag.ExitOnError)
 	ws := fs.String("workspace", ".", "workspace root")
+	addr := fs.String("http", "", "serve MCP over HTTP at this address (e.g. :8765) instead of stdio")
 	_ = fs.Parse(args)
 	root, err := absRoot(*ws)
 	if err != nil {
@@ -815,6 +989,10 @@ func cmdServeMCP(args []string) error {
 	srv := &mcp.Server{
 		Reg:    tools.Registry{Root: root},
 		Policy: guard.Policy{Root: root},
+	}
+	if *addr != "" {
+		fmt.Fprintf(os.Stderr, "MCP HTTP listening on %s (POST JSON-RPC)\n", *addr)
+		return http.ListenAndServe(*addr, mcp.NewHTTPHandler(srv))
 	}
 	return srv.Serve(context.Background(), os.Stdin, os.Stdout)
 }
@@ -869,6 +1047,14 @@ func cmdEval(args []string) error {
 	tasksDir := fs.String("tasks", "evals/tasks", "directory of golden tasks")
 	useMCP := fs.Bool("mcp", false, "execute tools via MCP subprocess")
 	keep := fs.Bool("keep", false, "keep temp workspace copies")
+	provider := fs.String("provider", "", "real-eval provider (with -real)")
+	model := fs.String("model", "", "real-eval model (with -real)")
+	fakeE := fs.Bool("fake", false, "use deterministic fake LLM for all tasks (ignores scripts)")
+	realE := fs.Bool("real", false, "run tasks with a real model instead of script.json (needs -provider/-model or env)")
+	ablateF := fs.String("ablate", "", "ablations (comma list): heal,retry,loopblock,detail,memory,rag")
+	maxUSDF := fs.Float64("max-usd", maxUSDBudget(), "max estimated USD per task (0 = off)")
+	learn := fs.Bool("learn", false, "after the suite, run sleep consolidation so failures become lessons")
+	outPath := fs.String("out", "", "write JSON report to this path")
 	_ = fs.Parse(args)
 	entries, err := os.ReadDir(*tasksDir)
 	if err != nil {
@@ -884,21 +1070,73 @@ func cmdEval(args []string) error {
 	if len(ids) == 0 {
 		return fmt.Errorf("no tasks under %s", *tasksDir)
 	}
+	originRoot, _ := absRoot(".")
+	stEval, err := store.Open(originRoot)
+	if err != nil {
+		return err
+	}
+	var evalClient llm.Client
+	if *realE || *fakeE {
+		evalClient, err = buildClient(*provider, *model, *fakeE, "", "")
+		if err != nil {
+			return err
+		}
+	}
+	eopts := evalOptions{
+		useMCP: *useMCP, keep: *keep, realEval: *realE, fake: *fakeE,
+		provider: *provider, model: *model, ablate: parseAblate(*ablateF),
+		maxUSD: *maxUSDF, originRoot: originRoot, st: stEval, client: evalClient,
+	}
 	passed := 0
+	totalIn, totalOut := 0, 0
+	totalCost := 0.0
+	var results []evalResult
 	for _, id := range ids {
-		ok, turns, status, err := evalOne(id, filepath.Join(*tasksDir, id), *useMCP, *keep)
+		r := evalOneFull(id, filepath.Join(*tasksDir, id), eopts)
+		results = append(results, r)
 		mark := "FAIL"
-		if ok {
+		if r.Pass {
 			mark = "PASS"
 			passed++
 		}
-		if err != nil {
-			fmt.Printf("%s %s error=%v\n", mark, id, err)
+		totalIn += r.TokensIn
+		totalOut += r.TokensOut
+		totalCost += r.CostUSD
+		if r.Err != "" {
+			fmt.Printf("%s %s error=%s\n", mark, id, r.Err)
 		} else {
-			fmt.Printf("%s %s status=%s turns=%d\n", mark, id, status, turns)
+			fmt.Printf("%s %s status=%s turns=%d tokens=%d cost=$%.4f %.1fs\n",
+				mark, id, r.Status, r.Turns, r.TokensIn+r.TokensOut, r.CostUSD, r.DurationSec)
 		}
 	}
-	fmt.Printf("eval: %d/%d passed\n", passed, len(ids))
+	fmt.Printf("eval: %d/%d passed · tokens=%d · est. cost=$%.4f\n", passed, len(ids), totalIn+totalOut, totalCost)
+	if *learn {
+		rep, lerr := heal.Consolidate(originRoot)
+		if lerr != nil {
+			fmt.Println("learn: error:", lerr)
+		} else {
+			for _, ln := range rep.Lines {
+				fmt.Println(ln)
+			}
+		}
+	}
+	if *outPath != "" {
+		report := map[string]any{
+			"generated_at": time.Now().UTC().Format(time.RFC3339),
+			"provider":     providerName(*provider), "model": modelName(*model),
+			"ablate": *ablateF, "total": len(ids), "passed": passed,
+			"tokens_in": totalIn, "tokens_out": totalOut, "cost_usd_est": totalCost,
+			"results": results,
+		}
+		data, merr := json.MarshalIndent(report, "", "  ")
+		if merr == nil {
+			merr = os.WriteFile(*outPath, data, 0o644)
+		}
+		if merr != nil {
+			return merr
+		}
+		fmt.Printf("report written: %s\n", *outPath)
+	}
 	if passed != len(ids) {
 		os.Exit(1)
 	}
@@ -1010,7 +1248,7 @@ func cmdModels(args []string) error {
 
 // cmdRepl is the plain-terminal interactive loop: type a task to run it,
 // slash commands manage provider/model/images/voice for the session.
-func cmdRepl(root, provider, model string, fake bool, script, checker string, useMCP, approve bool, maxTurns int, speakFlag bool, initImages []string, baseURL string, ctxFallback int) error {
+func cmdRepl(root, provider, model string, fake bool, script, checker string, useMCP, approve bool, maxTurns int, speakFlag bool, initImages []string, baseURL string, ctxFallback int, ablate map[string]bool, maxUSD float64, mcpHTTP string, mcpServers []config.MCPServer) error {
 	st, err := store.Open(root)
 	if err != nil {
 		return err
@@ -1080,23 +1318,28 @@ func cmdRepl(root, provider, model string, fake bool, script, checker string, us
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
-		res, err := runAgent(ctx, runConfig{
+		replCfg := runConfig{
 			root: root, st: st, runID: runID,
 			policy:           guard.Policy{Root: root, ApproveDestructive: approve},
 			checker:          checker,
 			useMCP:           state.MCP,
+			mcpHTTP:          mcpHTTP,
+			mcpServers:       mcpServers,
 			maxTurns:         maxTurns,
 			images:           images,
 			prompt:           true,
 			systemAppend:     heal.ContextText(root, state.Task),
 			maxContextTokens: contextTokenBudget(ctxFallback),
-		}, client, state.Task)
+		}
+		applyAblate(&replCfg, ablate, maxUSD)
+		res, err := runAgent(ctx, replCfg, client, state.Task)
 		cancel()
 		if err != nil {
 			fmt.Println("error:", err)
 			continue
 		}
 		_ = st.Event(runID, "finished", map[string]any{"status": string(res.Status), "turns": res.Turns, "note": res.Note})
+		_ = heal.TrackOutcome(root, runID)
 		fmt.Printf("status=%s turns=%d run_id=%s\n", res.Status, res.Turns, runID)
 		if res.Final != "" {
 			fmt.Printf("final: %s\n", res.Final)
@@ -1128,6 +1371,12 @@ func cmdIndex(args []string) error {
 	snap := filepath.Join(root, ".gif", "index.json")
 	_ = idx.Save(snap)
 	fmt.Printf("index: %d files, %d symbols (skipped %d) -> %s\n", files, syms, idx.Skipped, snap)
+	if idx.EmbedModel != "" {
+		fmt.Printf("embeddings: %d files via %s (hybrid retrieval on)\n", len(idx.Embeddings), idx.EmbedModel)
+	}
+	if idx.EmbedError != "" {
+		fmt.Fprintf(os.Stderr, "warning: embeddings skipped: %s (lexical retrieval still works)\n", idx.EmbedError)
+	}
 	if *query != "" {
 		fmt.Println(idx.Query(*query, 8000))
 	}
@@ -1170,7 +1419,7 @@ func gifCard(name, url string) a2a.Card {
 		ProtocolVersion: "0.1", Name: name, URL: url, Version: version,
 		Description:  "GIF — Go Intelligent Fixer coding agent (self-healing, MCP tools, policy-gated)",
 		Skills:       skills,
-		Capabilities: map[string]bool{"streaming": false, "pushNotifications": false},
+		Capabilities: map[string]bool{"streaming": true, "pushNotifications": false},
 	}
 }
 
@@ -1195,6 +1444,7 @@ func cmdServeA2A(args []string) error {
 	provider := fs.String("provider", "", "LLM provider")
 	model := fs.String("model", "", "model name")
 	maxTurns := fs.Int("max-turns", 25, "max agent turns per delegated task")
+	isolate := fs.Bool("isolate", true, "run each delegated task in its own temporary git worktree (parallel-safe)")
 	_ = fs.Parse(args)
 	root, err := absRoot(*ws)
 	if err != nil {
@@ -1215,11 +1465,28 @@ func cmdServeA2A(args []string) error {
 		if err != nil {
 			return a2a.Result{}, err
 		}
+		// Parallel-safe isolation: each delegated task gets its own worktree
+		// of HEAD. Non-git workspaces (or -isolate=false) share the workspace.
+		taskRoot := root
+		var wt *worktree.Tree
+		if *isolate {
+			w, werr := worktree.Create(root)
+			switch {
+			case werr == nil:
+				wt = w
+				taskRoot = w.Dir
+				defer func() { _ = wt.Remove() }()
+			case errors.Is(werr, worktree.ErrNotGit):
+				// shared workspace is the documented fallback
+			default:
+				fmt.Fprintf(os.Stderr, "warning: worktree isolation unavailable: %v (using shared workspace)\n", werr)
+			}
+		}
 		rctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 		defer cancel()
 		res, err := runAgent(rctx, runConfig{
-			root: root, st: st, runID: runID,
-			policy:       guard.Policy{Root: root},
+			root: taskRoot, st: st, runID: runID,
+			policy:       guard.Policy{Root: taskRoot},
 			maxTurns:     *maxTurns,
 			systemAppend: heal.ContextText(root, task),
 		}, client, task)
@@ -1234,8 +1501,16 @@ func cmdServeA2A(args []string) error {
 		if summary == "" {
 			summary = res.Note
 		}
-		return a2a.Result{TaskID: taskID, Status: status, Summary: summary,
-			Artifacts: []string{filepath.Join(root, ".gif", "runs", runID)}}, nil
+		artifacts := []string{filepath.Join(root, ".gif", "runs", runID)}
+		if wt != nil {
+			if diff, derr := wt.Diff(); derr == nil && strings.TrimSpace(diff) != "" {
+				patch := filepath.Join(root, ".gif", "runs", runID, "delegated.patch")
+				if os.MkdirAll(filepath.Dir(patch), 0o755) == nil && os.WriteFile(patch, []byte(diff), 0o644) == nil {
+					artifacts = append(artifacts, patch)
+				}
+			}
+		}
+		return a2a.Result{TaskID: taskID, Status: status, Summary: summary, Artifacts: artifacts}, nil
 	})
 	fmt.Fprintf(os.Stderr, "gif a2a agent %q listening on http://%s (card at /.well-known/agent-card.json)\n", *name, addr)
 	return http.ListenAndServe(addr, handler)
@@ -1246,6 +1521,7 @@ func cmdDelegate(args []string) error {
 	url := fs.String("url", "", "agent base URL (from its Agent Card)")
 	task := fs.String("task", "", "task to delegate")
 	taskID := fs.String("task-id", "", "task id (default: timestamp)")
+	stream := fs.Bool("stream", false, "consume the SSE progress stream (/tasks/stream) instead of one blocking call")
 	_ = fs.Parse(args)
 	if *url == "" || *task == "" {
 		return fmt.Errorf("-url and -task are required")
@@ -1260,7 +1536,15 @@ func cmdDelegate(args []string) error {
 	if id == "" {
 		id = "gif-" + time.Now().Format("20060102-150405")
 	}
-	res, err := a2a.Delegate(ctx, *url, id, *task)
+	var res a2a.Result
+	if *stream {
+		res, err = a2a.DelegateStream(ctx, *url, id, *task, func(ev a2a.StreamEvent) error {
+			fmt.Fprintf(os.Stderr, "[a2a %s] %s\n", ev.Event, truncate(string(ev.Data), 300))
+			return nil
+		})
+	} else {
+		res, err = a2a.Delegate(ctx, *url, id, *task)
+	}
 	if err != nil {
 		return err
 	}

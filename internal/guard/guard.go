@@ -31,6 +31,9 @@ func (d Decision) String() string {
 type Policy struct {
 	Root               string // absolute workspace root
 	ApproveDestructive bool   // CLI --approve: Ask becomes Allow (still audited)
+	// ExtraTools are names of external MCP/plugin tools allowed by the policy
+	// (their arguments are opaque to the workspace path checks).
+	ExtraTools map[string]bool
 }
 
 var destructive = []string{
@@ -148,6 +151,9 @@ func (p Policy) Check(tool string, args json.RawMessage) (Decision, string) {
 	case "run_tests", "git_diff", "git_status":
 		return Allow, "read-only tool"
 	default:
+		if p.ExtraTools[tool] {
+			return Allow, "external MCP/plugin tool (registered)"
+		}
 		return Deny, "unknown tool: " + tool
 	}
 }

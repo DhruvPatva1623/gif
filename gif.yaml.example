@@ -20,3 +20,12 @@ approve: false
 
 # Extra system guidance appended to every run in this repo.
 system_append: Keep changes small and run the tests before finishing.
+
+# External MCP tool servers ("plugin slots"). Each item is either a command
+# (stdio MCP server) or an http(s) URL (streamable-HTTP MCP server). Their
+# tools are merged into the agent; name clashes get a <server>__ prefix and
+# likely-mutating plugin tools are checkpointed first.
+# mcp_servers:
+#   - filesystem: npx -y "@modelcontextprotocol/server-filesystem" .
+#   - remote: http://127.0.0.1:8765
+

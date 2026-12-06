@@ -6,13 +6,16 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/KunjShah95/gif/internal/guard"
 	"github.com/KunjShah95/gif/internal/llm"
@@ -34,6 +37,14 @@ type rpcResp struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	} `json:"error,omitempty"`
+}
+
+// ToolClient is the transport-independent MCP surface used by the agent:
+// both the stdio Client and the HTTPClient implement it.
+type ToolClient interface {
+	ListTools(ctx context.Context) ([]llm.ToolSchema, error)
+	ToolFunc() func(ctx context.Context, call llm.ToolCall) (string, error)
+	Close() error
 }
 
 // ---- Server ----
@@ -117,6 +128,48 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	return nil
 }
 
+// ---- HTTP transport (streamable HTTP, POST JSON-RPC) ----
+
+// HTTPHandler exposes the same MCP server over HTTP. POST carries one
+// JSON-RPC message and receives a JSON (or SSE) response; GET is rejected
+// because this server never initiates messages.
+type HTTPHandler struct {
+	Server *Server
+}
+
+// NewHTTPHandler wraps a Server as an http.Handler for `serve-mcp -http`.
+func NewHTTPHandler(s *Server) http.Handler { return &HTTPHandler{Server: s} }
+
+func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "MCP streamable HTTP accepts POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var req rpcReq
+	if err := json.Unmarshal(body, &req); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(rpcResp{JSONRPC: "2.0", Error: &struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		}{-32700, "parse error: " + err.Error()}})
+		return
+	}
+	if len(req.ID) == 0 { // notification: no response body
+		h.Server.handle(r.Context(), req)
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	resp := h.Server.handle(r.Context(), req)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
 // ---- Client (subprocess) ----
 
 type Client struct {
@@ -187,7 +240,11 @@ func (c *Client) call(method string, params any) (json.RawMessage, error) {
 }
 
 func (c *Client) ListTools(ctx context.Context) ([]llm.ToolSchema, error) {
-	raw, err := c.call("tools/list", map[string]any{})
+	return listTools(c.call)
+}
+
+func listTools(call func(string, any) (json.RawMessage, error)) ([]llm.ToolSchema, error) {
+	raw, err := call("tools/list", map[string]any{})
 	if err != nil {
 		return nil, err
 	}
@@ -202,12 +259,16 @@ func (c *Client) ListTools(ctx context.Context) ([]llm.ToolSchema, error) {
 
 // ToolFunc adapts the MCP client to the agent loop's tool interface.
 func (c *Client) ToolFunc() func(ctx context.Context, call llm.ToolCall) (string, error) {
-	return func(ctx context.Context, call llm.ToolCall) (string, error) {
-		var args json.RawMessage = call.Args
+	return toolFunc(c.call)
+}
+
+func toolFunc(call func(string, any) (json.RawMessage, error)) func(ctx context.Context, tc llm.ToolCall) (string, error) {
+	return func(ctx context.Context, tc llm.ToolCall) (string, error) {
+		var args json.RawMessage = tc.Args
 		if len(args) == 0 {
 			args = json.RawMessage(`{}`)
 		}
-		raw, err := c.call("tools/call", map[string]any{"name": call.Name, "arguments": args})
+		raw, err := call("tools/call", map[string]any{"name": tc.Name, "arguments": args})
 		if err != nil {
 			return "", err
 		}
@@ -240,3 +301,104 @@ func (c *Client) Close() error {
 	_ = c.cmd.Process.Kill()
 	return c.cmd.Wait()
 }
+
+// ---- Client (HTTP) ----
+
+// HTTPClient talks to a remote MCP server over streamable HTTP. It supports
+// the same ListTools/ToolFunc surface as the stdio Client.
+type HTTPClient struct {
+	URL  string
+	HTTP *http.Client
+	next int
+	mu   sync.Mutex
+}
+
+// DialHTTP connects to an MCP HTTP endpoint and performs initialize.
+func DialHTTP(ctx context.Context, url string) (*HTTPClient, error) {
+	c := &HTTPClient{URL: strings.TrimRight(url, "/"), next: 1}
+	if _, err := c.callCtx(ctx, "initialize", map[string]any{}); err != nil {
+		return nil, fmt.Errorf("mcp initialize: %w", err)
+	}
+	return c, nil
+}
+
+func (c *HTTPClient) call(method string, params any) (json.RawMessage, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	return c.callCtx(ctx, method, params)
+}
+
+func (c *HTTPClient) callCtx(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id := c.next
+	c.next++
+	p, _ := json.Marshal(params)
+	reqBody, _ := json.Marshal(rpcReq{JSONRPC: "2.0", ID: json.RawMessage(fmt.Sprint(id)), Method: method, Params: p})
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL, bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, err
+	}
+	hreq.Header.Set("Content-Type", "application/json")
+	hreq.Header.Set("Accept", "application/json, text/event-stream")
+	hc := c.HTTP
+	if hc == nil {
+		hc = &http.Client{}
+	}
+	resp, err := hc.Do(hreq)
+	if err != nil {
+		return nil, fmt.Errorf("mcp http %s: %w", method, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		return nil, fmt.Errorf("mcp http %s: status %d: %s", method, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	r, err := decodeRPCResponse(body, id)
+	if err != nil {
+		return nil, fmt.Errorf("mcp http %s: %w", method, err)
+	}
+	if r.Error != nil {
+		return nil, fmt.Errorf("mcp %s error %d: %s", method, r.Error.Code, r.Error.Message)
+	}
+	return r.Result, nil
+}
+
+// decodeRPCResponse accepts a plain JSON-RPC response or an SSE stream and
+// returns the response matching id.
+func decodeRPCResponse(body []byte, id int) (rpcResp, error) {
+	var r rpcResp
+	if err := json.Unmarshal(body, &r); err == nil && (r.ID != nil || r.Result != nil || r.Error != nil) {
+		return r, nil
+	}
+	sc := bufio.NewScanner(bytes.NewReader(body))
+	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		data, ok := strings.CutPrefix(line, "data:")
+		if !ok {
+			continue
+		}
+		var candidate rpcResp
+		if json.Unmarshal([]byte(strings.TrimSpace(data)), &candidate) != nil {
+			continue
+		}
+		var got int
+		_ = json.Unmarshal(candidate.ID, &got)
+		if got == id {
+			return candidate, nil
+		}
+	}
+	return rpcResp{}, fmt.Errorf("no JSON-RPC response for id %d", id)
+}
+
+func (c *HTTPClient) ListTools(ctx context.Context) ([]llm.ToolSchema, error) {
+	return listTools(c.call)
+}
+
+func (c *HTTPClient) ToolFunc() func(ctx context.Context, call llm.ToolCall) (string, error) {
+	return toolFunc(c.call)
+}
+
+// Close is a no-op for HTTP (the connection is not owned by the client).
+func (c *HTTPClient) Close() error { return nil }

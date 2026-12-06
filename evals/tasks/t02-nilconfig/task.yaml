@@ -1,0 +1,4 @@
+goal: Fix Load in config.go. It panics with 'assignment to entry in nil map' when given key=value pairs.
+checker: go test ./...
+script: script.json
+max_turns: 10

@@ -25,6 +25,13 @@
 | Local-only data | `gif privacy` command, docs/23; all state remains under `<ws>/.gif` + user config dir | manual / docs |
 | #1 interactive approvals | policy `Ask` now opens a TUI dialog (`y` approve / `n` deny) via `tui.ApprovalMsg`; the agent goroutine blocks until answered or cancelled | `internal/tui/approval_test.go`, `cmd/gif` gated test |
 | #12 `-plan` in the TUI | `/plan` toggles plan mode and the next submit runs planner + per-step workers with streamed events | `internal/tui/approval_test.go` plan test |
+| #4 git checkpoints | `heal.Snapshot` stores a git tree object (temporary index, real index untouched) when the workspace is a git root; `Restore` checks it out and prunes extra files; copy fallback elsewhere | `internal/heal/git_checkpoint_test.go` |
+| #6 embeddings hybrid | optional `GIF_EMBED_MODEL` (Ollama `bge-m3` etc.): per-file vectors at index time, cosine blended into query ranking | `internal/rag/embed_test.go` |
+| #8 gopls context | `gopls workspace_symbol` boosts `code_context` candidates when gopls + go.mod are present (`GIF_LSP=off` to disable) | `internal/rag/lsp_test.go` |
+| #7 MCP HTTP + A2A streaming | `serve-mcp -http`, `run -mcp-http`, streamable HTTP client; A2A `/tasks/stream` SSE + `delegate -stream` | `internal/mcp`, `internal/a2a` tests |
+| #10 plugin slots | `gif.yaml mcp_servers:` (stdio command or HTTP URL) merged into the agent with collision-safe names, policy allowance and checkpoints | `cmd/gif/plugin_test.go` |
+| #11 worktree isolation | `serve-a2a` runs each delegated task in its own git worktree and returns the diff as `delegated.patch` | `internal/worktree` tests |
+| #13 update checks + signing | `gif update -check` against GitHub releases; keyless cosign signing of archives/checksums in the release workflow | `cmd/gif/update_test.go` |
 
 Still open from the list below: the in-TUI `/sessions` picker, git-based checkpoints, full T01–T20 ablations.
 
@@ -39,8 +46,8 @@ Still open from the list below: the in-TUI `/sessions` picker, git-based checkpo
 3. **Session resume in TUI** — ✅ CLI `gif sessions` + `-resume` (plain and
    TUI) and `/sessions <id>` transcript viewer. Remaining: a picker that
    reopens a run inside the session screen.
-4. **Git-based checkpoints** — replaces full-tree copies (faster, handles
-   large repos, integrates with `gif restore` UI).
+4. **Git-based checkpoints** — ✅ done: git tree objects with a temporary
+   index and copy fallback (see the table above).
 5. **Full T01–T20 suite + ablations** — remaining golden tasks as real
    eval cards, then the thesis tables: healing on/off, sleep on/off,
    single vs plan vs supervisor, RAG on/off, cost-per-success by model
@@ -48,13 +55,13 @@ Still open from the list below: the in-TUI `/sessions` picker, git-based checkpo
 
 ## P2 — valuable, later
 
-- Embeddings retrieval (local `bge-m3` via Ollama) hybrid with symbol index
-- MCP HTTP/streamable transport + A2A streaming/push notifications
-- LSP context (gopls definitions/references) feeding `code_context`
+- Embeddings retrieval (local `bge-m3` via Ollama) hybrid with symbol index — ✅ done
+- MCP HTTP/streamable transport + A2A streaming/push notifications — ✅ HTTP transport and SSE streaming done; push notifications remain
+- LSP context (gopls definitions/references) feeding `code_context` — ✅ workspace symbols done
 - Config profiles (`gif.yaml`) — ✅ done (docs/23)
-- Skills/plugin slots (OpenCode `packages/plugin` pattern) for custom tools
+- Skills/plugin slots (OpenCode `packages/plugin` pattern) for custom tools — ✅ external MCP servers via `gif.yaml`
 - Worktree isolation for parallel delegated agents; packaging (installers,
-  signed binaries)
+  signed binaries) — ✅ worktrees + keyless signing; package-manager manifests remain
 
 ## P3 — research directions (thesis future-work chapter)
 

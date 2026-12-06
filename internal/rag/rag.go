@@ -4,6 +4,7 @@
 package rag
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -38,6 +39,11 @@ type Index struct {
 	Files   map[string]FileIdx  `json:"files"`
 	BySym   map[string][]Symbol `json:"-"`
 	Skipped int                 `json:"skipped"`
+	// Hybrid retrieval (optional): one normalized vector per file.
+	Embeddings map[string][]float32 `json:"embeddings,omitempty"`
+	EmbedModel string               `json:"embed_model,omitempty"`
+	EmbedError string               `json:"embed_error,omitempty"`
+	Embedder   Embedder             `json:"-"`
 }
 
 var skipDirs = map[string]bool{".git": true, ".gif": true, "vendor": true, "node_modules": true, "target": true, "dist": true, "build": true}
@@ -51,7 +57,14 @@ var textExts = map[string]bool{
 var genericSym = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?(?:async\s+)?(?:func|function|class|def|type|interface|struct|enum|impl|fn)\s+([A-Za-z_][A-Za-z0-9_]*)|^\s*(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*[:=]`)
 
 // Build scans root and indexes text files (skips binaries, vendored, huge).
+// When GIF_EMBED_MODEL is set it also computes file embeddings for hybrid
+// retrieval (EmbedError records a non-fatal embedding failure).
 func Build(root string) (*Index, error) {
+	return BuildWithEmbedder(root, EmbedderFromEnv())
+}
+
+// BuildWithEmbedder is Build with an explicit embedder (nil = lexical only).
+func BuildWithEmbedder(root string, emb Embedder) (*Index, error) {
 	idx := &Index{Root: root, Files: map[string]FileIdx{}, BySym: map[string][]Symbol{}}
 	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -89,6 +102,12 @@ func Build(root string) (*Index, error) {
 		}
 		return nil
 	})
+	idx.Embedder = emb
+	if err == nil && emb != nil {
+		if eerr := idx.embedFiles(context.Background(), emb); eerr != nil {
+			idx.EmbedError = eerr.Error()
+		}
+	}
 	return idx, err
 }
 
@@ -231,6 +250,14 @@ func (ix *Index) Query(query string, maxBytes int) string {
 			delete(scores, rel)
 		}
 	}
+	hybrid := ix.semanticScores(query, scores)
+	lspFiles := 0
+	if syms, err := lspSymbolQuery(context.Background(), ix.Root, query); err == nil {
+		for _, s := range syms {
+			scores[s.Path] += 8
+			lspFiles++
+		}
+	}
 	var ranked []scored
 	for p, s := range scores {
 		ranked = append(ranked, scored{p, s})
@@ -243,6 +270,15 @@ func (ix *Index) Query(query string, maxBytes int) string {
 		ranked = ranked[:6]
 	}
 	var b strings.Builder
+	if hybrid {
+		b.WriteString("ranking: hybrid (lexical + embeddings)\n")
+	}
+	if lspFiles > 0 {
+		b.WriteString("ranking: gopls workspace symbols boosted\n")
+	}
+	if hybrid || lspFiles > 0 {
+		b.WriteString("\n")
+	}
 	for _, r := range ranked {
 		f := ix.Files[r.path]
 		fmt.Fprintf(&b, "## %s (score %d)\n", r.path, r.score)

@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/KunjShah95/gif/internal/guard"
+	"github.com/KunjShah95/gif/internal/llm"
 	"github.com/KunjShah95/gif/internal/tools"
 )
 
@@ -63,5 +66,47 @@ func TestServeLoop(t *testing.T) {
 	}
 	if len(methods) != 2 || methods[0] != "1" || methods[1] != "2" {
 		t.Fatalf("responses = %v", methods)
+	}
+}
+
+func TestHTTPTransportRoundtrip(t *testing.T) {
+	srv := newTestServer(t)
+	hs := httptest.NewServer(NewHTTPHandler(srv))
+	defer hs.Close()
+
+	c, err := DialHTTP(context.Background(), hs.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	listed, err := c.ListTools(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) == 0 {
+		t.Fatal("no tools listed over HTTP")
+	}
+	exec := c.ToolFunc()
+	out, err := exec(context.Background(), llm.ToolCall{Name: "write_file", Args: json.RawMessage(`{"path":"h.txt","content":"over http"}`)})
+	if err != nil || !strings.Contains(out, "wrote h.txt") {
+		t.Fatalf("write over HTTP: out=%q err=%v", out, err)
+	}
+	// Policy is enforced inside the server for the HTTP transport too.
+	out, err = exec(context.Background(), llm.ToolCall{Name: "write_file", Args: json.RawMessage(`{"path":"../escape.txt","content":"x"}`)})
+	if err == nil || !strings.Contains(out, "policy") {
+		t.Fatalf("escape should be policy-blocked: out=%q err=%v", out, err)
+	}
+}
+
+func TestHTTPHandlerRejectsGET(t *testing.T) {
+	hs := httptest.NewServer(NewHTTPHandler(newTestServer(t)))
+	defer hs.Close()
+	resp, err := http.Get(hs.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET status = %d", resp.StatusCode)
 	}
 }

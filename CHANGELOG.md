@@ -19,6 +19,22 @@ project uses `vMAJOR.MINOR.PATCH` git tags and GoReleaser.
 - Three more golden eval tasks: `demo-fixsub`, `demo-edit-greet`,
   `demo-add-file`.
 - CI now runs on Linux/macOS/Windows, plus `-race`, `gofmt`, and the eval suite.
+- Git-backed checkpoints: snapshots become git tree objects in a work tree
+  (temporary index; the real index is untouched), with the old full-copy format
+  as fallback. `gif restore` handles both.
+- Hybrid `code_context`: optional local embeddings (`GIF_EMBED_MODEL`, e.g.
+  `bge-m3` via Ollama) blended with the lexical ranking, plus gopls workspace
+  symbols when gopls is installed (`GIF_LSP=off` to disable).
+- MCP over streamable HTTP (`gif serve-mcp -http :8765`,
+  `gif run -mcp-http URL`) and A2A SSE progress streaming
+  (`/tasks/stream`, `gif delegate -stream`).
+- Plugin slots: external MCP tool servers declared under `mcp_servers:` in
+  `gif.yaml` (stdio command or HTTP URL), merged with collision-safe names.
+- Worktree isolation for parallel A2A delegated agents (`serve-a2a`,
+  `-isolate=false` to opt out); the delegated diff is saved as
+  `delegated.patch`.
+- `gif update -check` (latest GitHub release vs running version) and keyless
+  cosign signing of release archives/checksums in the release workflow.
 
 ## 0.8.0
 

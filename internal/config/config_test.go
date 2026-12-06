@@ -60,7 +60,7 @@ func TestLoadMissingFileIsZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg != (Config{}) {
+	if cfg.Provider != "" || cfg.Model != "" || cfg.MaxTurns != 0 || len(cfg.MCPServers) != 0 {
 		t.Fatalf("missing gif.yaml should give zero config, got %+v", cfg)
 	}
 }
@@ -76,5 +76,48 @@ func TestLoadFromWorkspace(t *testing.T) {
 	}
 	if cfg.Provider != "ollama" || cfg.Model != "qwen" {
 		t.Fatalf("cfg = %+v", cfg)
+	}
+}
+
+func TestParseMCPServers(t *testing.T) {
+	text := `provider: ollama
+mcp_servers:
+  - filesystem: npx -y "@modelcontextprotocol/server-filesystem" .
+  - remote: http://127.0.0.1:8765
+checker: go test ./...
+`
+	cfg, err := Parse(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.MCPServers) != 2 {
+		t.Fatalf("servers = %+v", cfg.MCPServers)
+	}
+	fs := cfg.MCPServers[0]
+	if fs.Name != "filesystem" || fs.Command != "npx" || len(fs.Args) != 3 || fs.Args[1] != "@modelcontextprotocol/server-filesystem" {
+		t.Fatalf("stdio server = %+v", fs)
+	}
+	if cfg.MCPServers[1].Name != "remote" || cfg.MCPServers[1].URL != "http://127.0.0.1:8765" {
+		t.Fatalf("http server = %+v", cfg.MCPServers[1])
+	}
+	// A scalar value after mcp_servers is a config error, not silently ignored.
+	if _, err := Parse("mcp_servers: nope\n"); err == nil {
+		t.Fatal("expected an error for a non-list mcp_servers value")
+	}
+	if _, err := Parse("mcp_servers:\n  - broken-line\n"); err == nil {
+		t.Fatal("expected an error for a malformed item")
+	}
+}
+
+func TestSplitCommand(t *testing.T) {
+	got := splitCommand(`npx -y "my package" --root C:\work\repo`)
+	want := []string{"npx", "-y", "my package", "--root", `C:\work\repo`}
+	if len(got) != len(want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v want %v", got, want)
+		}
 	}
 }

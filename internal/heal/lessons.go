@@ -18,8 +18,13 @@ type Lesson struct {
 	Evidence  string `json:"evidence,omitempty"`
 	SourceRun string `json:"source_run,omitempty"`
 	Uses      int    `json:"uses"`
+	Successes int    `json:"successes,omitempty"` // runs that used this lesson and passed the checker
+	Failures  int    `json:"failures,omitempty"`  // runs that used it and still failed
 	LastSeen  string `json:"last_seen,omitempty"`
 }
+
+// Score is the lesson's net track record (successes − failures).
+func (l Lesson) Score() int { return l.Successes - l.Failures }
 
 func lessonsPath(ws string) string { return filepath.Join(ws, ".gif", "lessons.json") }
 
@@ -39,8 +44,18 @@ func LoadLessons(ws string) ([]Lesson, error) {
 	return out, nil
 }
 
+func lessonLess(a, b Lesson) bool {
+	if a.Score() != b.Score() {
+		return a.Score() > b.Score()
+	}
+	if a.Uses != b.Uses {
+		return a.Uses > b.Uses
+	}
+	return a.Pattern < b.Pattern
+}
+
 func SaveLessons(ws string, lessons []Lesson) error {
-	sort.Slice(lessons, func(i, j int) bool { return lessons[i].Uses > lessons[j].Uses })
+	sort.Slice(lessons, func(i, j int) bool { return lessonLess(lessons[i], lessons[j]) })
 	if len(lessons) > 100 {
 		lessons = lessons[:100]
 	}
@@ -73,10 +88,17 @@ func classifyText(patternHints string) (pattern, lesson string) {
 	t := strings.ToLower(patternHints)
 	first := ""
 	for _, ln := range strings.Split(patternHints, "\n") {
-		if s := strings.TrimSpace(ln); s != "" {
-			first = s
-			break
+		s := strings.TrimSpace(ln)
+		// Skip go-test package headers and empty summaries: they make
+		// useless one-off patterns ("# pkg", "<nil>") instead of lessons.
+		if s == "" || s == "<nil>" || s == "FAIL" || strings.HasPrefix(s, "# ") || strings.HasPrefix(s, "ok  ") {
+			continue
 		}
+		first = s
+		break
+	}
+	if first == "" {
+		first = "unknown failure"
 	}
 	switch {
 	case strings.Contains(t, "timed out") || strings.Contains(t, "timeout"):
@@ -176,13 +198,20 @@ func Consolidate(ws string) (SleepReport, error) {
 			rep.Added++
 		}
 	}
+	// Decay: drop established lessons whose outcomes are net-negative.
+	for pattern, l := range byPattern {
+		if l.Uses >= 3 && l.Failures > l.Successes {
+			delete(byPattern, pattern)
+			rep.Pruned++
+		}
+	}
 	var all []Lesson
 	for _, l := range byPattern {
 		all = append(all, *l)
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].Uses > all[j].Uses })
+	sort.Slice(all, func(i, j int) bool { return lessonLess(all[i], all[j]) })
 	if len(all) > 100 {
-		rep.Pruned = len(all) - 100
+		rep.Pruned += len(all) - 100
 		all = all[:100]
 	}
 	rep.TotalLessons = len(all)
@@ -195,7 +224,11 @@ func Consolidate(ws string) (SleepReport, error) {
 	)
 	for _, l := range all {
 		if l.Uses >= 1 {
-			rep.Lines = append(rep.Lines, fmt.Sprintf("  • [%s] %s (used ×%d)", l.Pattern, l.Lesson, l.Uses))
+			suffix := fmt.Sprintf("(used ×%d)", l.Uses)
+			if l.Successes+l.Failures > 0 {
+				suffix = fmt.Sprintf("(used ×%d ✓%d ✗%d)", l.Uses, l.Successes, l.Failures)
+			}
+			rep.Lines = append(rep.Lines, fmt.Sprintf("  • [%s] %s %s", l.Pattern, l.Lesson, suffix))
 		}
 	}
 	return rep, nil
@@ -214,6 +247,9 @@ func RelevantLessons(ws, task string, n int) []Lesson {
 	}
 	var ss []scored
 	for _, l := range lessons {
+		if l.Failures > l.Successes {
+			continue // net-negative track record: stop injecting it
+		}
 		text := strings.ToLower(l.Pattern + " " + l.Lesson)
 		score := 0
 		for tok := range toks {
@@ -228,6 +264,9 @@ func RelevantLessons(ws, task string, n int) []Lesson {
 	sort.Slice(ss, func(i, j int) bool {
 		if ss[i].score != ss[j].score {
 			return ss[i].score > ss[j].score
+		}
+		if ss[i].l.Score() != ss[j].l.Score() {
+			return ss[i].l.Score() > ss[j].l.Score()
 		}
 		return ss[i].l.Uses > ss[j].l.Uses
 	})
@@ -250,7 +289,11 @@ func ContextText(ws, task string) string {
 	var b strings.Builder
 	b.WriteString("Lessons from previous runs (sleep consolidation — apply where relevant):")
 	for _, l := range rel {
-		fmt.Fprintf(&b, "\n- [%s] %s (used ×%d)", l.Pattern, l.Lesson, l.Uses)
+		suffix := fmt.Sprintf("(used ×%d)", l.Uses)
+		if l.Successes+l.Failures > 0 {
+			suffix = fmt.Sprintf("(used ×%d ✓%d ✗%d)", l.Uses, l.Successes, l.Failures)
+		}
+		fmt.Fprintf(&b, "\n- [%s] %s %s", l.Pattern, l.Lesson, suffix)
 	}
 	return b.String()
 }

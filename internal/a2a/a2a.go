@@ -5,6 +5,7 @@
 package a2a
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -121,7 +122,139 @@ func NewHandler(card Card, fn HandlerFunc) http.Handler {
 		}
 		_ = json.NewEncoder(w).Encode(res)
 	})
+	// /tasks/stream is the same delegation over Server-Sent Events: an
+	// initial "task" event, heartbeats while the worker runs, then "result".
+	mux.HandleFunc("/tasks/stream", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported by this connection", http.StatusInternalServerError)
+			return
+		}
+		var treq TaskRequest
+		if err := json.NewDecoder(r.Body).Decode(&treq); err != nil || strings.TrimSpace(treq.Task) == "" {
+			http.Error(w, "bad task request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		writeEvent := func(event string, data any) {
+			b, _ := json.Marshal(data)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b)
+			flusher.Flush()
+		}
+		writeEvent("task", map[string]any{"task_id": treq.TaskID, "status": "working"})
+		done := make(chan Result, 1)
+		go func() {
+			res, err := fn(r.Context(), treq.TaskID, treq.Task)
+			if err != nil {
+				res = Result{TaskID: treq.TaskID, Status: "failed", Summary: err.Error()}
+			}
+			done <- res
+		}()
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case res := <-done:
+				writeEvent("result", res)
+				return
+			case <-ticker.C:
+				fmt.Fprint(w, ": heartbeat\n\n")
+				flusher.Flush()
+			case <-r.Context().Done():
+				return
+			}
+		}
+	})
 	return mux
+}
+
+// StreamEvent is one Server-Sent Event from /tasks/stream.
+type StreamEvent struct {
+	Event string
+	Data  json.RawMessage
+}
+
+// DelegateStream sends a task and consumes the SSE progress stream,
+// returning the final Result. onEvent (optional) sees every event.
+func DelegateStream(ctx context.Context, baseURL, taskID, task string, onEvent func(StreamEvent) error) (Result, error) {
+	payload, _ := json.Marshal(TaskRequest{TaskID: taskID, Task: task})
+	url := strings.TrimRight(baseURL, "/") + "/tasks/stream"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return Result{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		return Result{}, fmt.Errorf("delegate stream to %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return Result{}, fmt.Errorf("delegate stream http %d: %s", resp.StatusCode, trunc(string(body), 400))
+	}
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	var (
+		event string
+		data  strings.Builder
+		res   Result
+		got   bool
+	)
+	dispatch := func() error {
+		if event == "" && data.Len() == 0 {
+			return nil
+		}
+		ev := StreamEvent{Event: event, Data: json.RawMessage(data.String())}
+		if event == "result" {
+			if err := json.Unmarshal(ev.Data, &res); err != nil {
+				return fmt.Errorf("decode stream result: %w", err)
+			}
+			got = true
+		}
+		if onEvent != nil {
+			return onEvent(ev)
+		}
+		return nil
+	}
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" {
+			if err := dispatch(); err != nil {
+				return res, err
+			}
+			event, data = "", strings.Builder{}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue // heartbeat/comment
+		}
+		if v, ok := strings.CutPrefix(line, "event:"); ok {
+			event = strings.TrimSpace(v)
+		} else if v, ok := strings.CutPrefix(line, "data:"); ok {
+			if data.Len() > 0 {
+				data.WriteString("\n")
+			}
+			data.WriteString(strings.TrimSpace(v))
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return res, err
+	}
+	if err := dispatch(); err != nil {
+		return res, err
+	}
+	if !got {
+		return res, fmt.Errorf("a2a stream ended without a result event")
+	}
+	return res, nil
 }
 
 func trunc(s string, n int) string {

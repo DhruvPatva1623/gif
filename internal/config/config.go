@@ -29,6 +29,18 @@ type Config struct {
 	ContextTokens int
 	Approve       bool
 	SystemAppend  string
+	// MCPServers are external MCP tool servers ("plugin slots") started with
+	// the agent. Declared as a YAML block list under mcp_servers.
+	MCPServers []MCPServer
+}
+
+// MCPServer is one external tool server: either a stdio command (Command +
+// Args) or an HTTP endpoint (URL).
+type MCPServer struct {
+	Name    string
+	Command string
+	Args    []string
+	URL     string
 }
 
 // Path returns the profile path for a workspace root.
@@ -53,11 +65,28 @@ func Parse(text string) (Config, error) {
 	var cfg Config
 	sc := bufio.NewScanner(strings.NewReader(text))
 	lineNo := 0
+	inMCP := false
 	for sc.Scan() {
 		lineNo++
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") || line == "---" {
 			continue
+		}
+		if inMCP {
+			if strings.HasPrefix(line, "-") {
+				item := strings.TrimSpace(strings.TrimPrefix(line, "-"))
+				name, rawv, ok := strings.Cut(item, ":")
+				if !ok {
+					return cfg, fmt.Errorf("%s line %d: mcp_servers item needs \"- name: command|url\"", FileName, lineNo)
+				}
+				srv, err := parseMCPServer(strings.TrimSpace(name), parseValue(rawv))
+				if err != nil {
+					return cfg, fmt.Errorf("%s line %d: %w", FileName, lineNo, err)
+				}
+				cfg.MCPServers = append(cfg.MCPServers, srv)
+				continue
+			}
+			inMCP = false
 		}
 		key, raw, ok := strings.Cut(line, ":")
 		if !ok {
@@ -89,6 +118,12 @@ func Parse(text string) (Config, error) {
 			var b bool
 			b, err = strconv.ParseBool(val)
 			cfg.Approve = b
+		case "mcp_servers":
+			if val != "" {
+				err = fmt.Errorf("mcp_servers must be a block list (\"- name: command\")")
+			} else {
+				inMCP = true
+			}
 		default:
 			// Unknown key: ignore (forward compatible).
 		}
@@ -128,4 +163,55 @@ func parseValue(raw string) string {
 		s = s[:i]
 	}
 	return strings.TrimSpace(s)
+}
+
+// parseMCPServer reads "- name: <http(s) URL | command args...>".
+func parseMCPServer(name, val string) (MCPServer, error) {
+	if name == "" {
+		return MCPServer{}, fmt.Errorf("mcp_servers item needs a name")
+	}
+	if val == "" {
+		return MCPServer{}, fmt.Errorf("mcp_servers %q needs a command or URL", name)
+	}
+	if strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://") {
+		return MCPServer{Name: name, URL: val}, nil
+	}
+	fields := splitCommand(val)
+	if len(fields) == 0 {
+		return MCPServer{}, fmt.Errorf("mcp_servers %q has an empty command", name)
+	}
+	return MCPServer{Name: name, Command: fields[0], Args: fields[1:]}, nil
+}
+
+// splitCommand splits a command line on whitespace, honouring single/double
+// quotes. Backslashes are preserved (Windows paths).
+func splitCommand(s string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote byte
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			} else {
+				cur.WriteByte(c)
+			}
+		case c == '\'' || c == '"':
+			quote = c
+		case c == ' ' || c == '\t':
+			flush()
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	flush()
+	return out
 }
