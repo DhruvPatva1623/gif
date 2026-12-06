@@ -45,7 +45,11 @@ var secretNames = map[string]bool{
 	"credentials": true, ".git-credentials": true, ".netrc": true,
 }
 
-func isSecret(base string) bool {
+// IsSecret reports whether a base filename looks like a credential store.
+// Tools must apply this per file, not only to the requested path: a directory
+// walk (search) would otherwise read .env or id_rsa files it is denied direct
+// access to.
+func IsSecret(base string) bool {
 	b := strings.ToLower(base)
 	if secretNames[b] || strings.HasPrefix(b, ".env.") {
 		return true
@@ -130,7 +134,7 @@ func (p Policy) Check(tool string, args json.RawMessage) (Decision, string) {
 		if err != nil {
 			return Deny, err.Error()
 		}
-		if isSecret(filepath.Base(abs)) {
+		if IsSecret(filepath.Base(abs)) {
 			return Deny, "secret-looking file is off limits: " + filepath.Base(abs)
 		}
 		return Allow, "inside workspace"
