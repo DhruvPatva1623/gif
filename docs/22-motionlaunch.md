@@ -15,7 +15,7 @@ Studied 2026-12-06: motionvideo.xyz homepage (gallery + categories),
 | Skill pack (SKILL.md: storyboarding, choreography, tokens, renderer guides) | **Generated** SKILL.md from your studio fields; motion-token table; copy/download |
 | MCP config for agents | MCP config card (search/prompts/templates tools) |
 | Submit a video | Submit form → card persisted in localStorage gallery |
-| Pro templates/paywall | Free/local: everything above plus **WebM/PNG export** from the canvas itself — no account, no server |
+| Pro templates/paywall | Free/local: everything above plus **MP4 download** (WebM fallback) and PNG poster export from the canvas itself — no account, no server |
 
 ## Deliberate differences
 

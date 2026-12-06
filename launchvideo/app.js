@@ -368,25 +368,31 @@ ${BEATS[cfg.template] || BEATS.launch}
     downloadBlob(new Blob([$("#skillOut").textContent], { type: "text/markdown" }), "SKILL.md");
     toast("SKILL.md downloaded");
   });
-  $("#exportBtn").addEventListener("click", async () => {
-    const btn = $("#exportBtn");
+  async function doExport(preference) {
+    const btns = [$("#exportBtn"), $("#exportWebmBtn")];
     const status = $("#exportStatus");
     player.pause();
-    btn.disabled = true;
+    btns.forEach((b) => { if (b) b.disabled = true; });
     try {
-      const blob = await window.MLRender.exportWebM(canvas, getCfg, (p) => {
+      const { blob, ext } = await window.MLRender.exportVideo(canvas, getCfg, (p) => {
         status.textContent = `Exporting… ${Math.round(p * 100)}%`;
-      });
-      downloadBlob(blob, `motionlaunch-${state.template}.webm`);
-      status.textContent = "Exported WebM ✓";
-      toast("Launch video exported (WebM)");
+      }, preference);
+      downloadBlob(blob, `motionlaunch-${state.template}.${ext}`);
+      status.textContent = `Exported ${ext.toUpperCase()} ✓`;
+      if (ext === "mp4") {
+        toast("MP4 downloaded — ready to post");
+      } else {
+        toast("This browser can't record MP4 — WebM downloaded instead (latest Chrome/Edge records MP4)");
+      }
     } catch (err) {
       status.textContent = "";
       toast("Export failed: " + err.message);
     } finally {
-      btn.disabled = false;
+      btns.forEach((b) => { if (b) b.disabled = false; });
     }
-  });
+  }
+  $("#exportBtn").addEventListener("click", () => doExport("mp4"));
+  $("#exportWebmBtn").addEventListener("click", () => doExport("webm"));
   $("#posterBtn").addEventListener("click", () => {
     const cfg = getCfg();
     window.MLRender.drawFrame(canvas, cfg, cfg.duration * 0.85);

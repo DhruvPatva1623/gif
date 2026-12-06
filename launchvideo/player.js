@@ -403,18 +403,36 @@
     };
   }
 
-  function exportWebM(canvas, getCfg, onProgress) {
+  const MP4_MIMES = [
+    "video/mp4;codecs=avc1.640028,mp4a.40.2",
+    "video/mp4;codecs=avc1",
+    "video/mp4",
+  ];
+  const WEBM_MIMES = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
+
+  // pickMime returns the best supported recording mime for a preference
+  // ("mp4" | "webm"), falling back to the other container when unsupported.
+  function pickMime(preference) {
+    if (typeof window === "undefined" || !window.MediaRecorder || !MediaRecorder.isTypeSupported) return null;
+    const ordered = preference === "webm" ? [...WEBM_MIMES, ...MP4_MIMES] : [...MP4_MIMES, ...WEBM_MIMES];
+    return ordered.find((m) => MediaRecorder.isTypeSupported(m)) || null;
+  }
+
+  // exportVideo records the canvas to a downloadable file.
+  // Resolves { blob, ext, mime } — ext is "mp4" when the browser can record
+  // MP4 (latest Chrome/Edge/Safari), otherwise "webm" (honest fallback).
+  function exportVideo(canvas, getCfg, onProgress, preference) {
     return new Promise((resolve, reject) => {
       const cfg = getCfg();
       const dur = cfg.duration || 6;
       const stream = canvas.captureStream(30);
-      const mime = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"]
-        .find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+      const mime = pickMime(preference || "mp4");
       if (!mime) { reject(new Error("MediaRecorder is not supported in this browser")); return; }
+      const ext = mime.includes("mp4") ? "mp4" : "webm";
       const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 8000000 });
       const chunks = [];
       rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
-      rec.onstop = () => resolve(new Blob(chunks, { type: "video/webm" }));
+      rec.onstop = () => resolve({ blob: new Blob(chunks, { type: mime.split(";")[0] }), ext, mime });
       const start = performance.now();
       rec.start(200);
       function frame(now) {
@@ -428,5 +446,10 @@
     });
   }
 
-  window.MLRender = { drawFrame, createPlayer, exportWebM, ASPECTS };
+  // Back-compat wrapper: resolves just the Blob (WebM-preferred).
+  function exportWebM(canvas, getCfg, onProgress) {
+    return exportVideo(canvas, getCfg, onProgress, "webm").then((r) => r.blob);
+  }
+
+  window.MLRender = { drawFrame, createPlayer, exportWebM, exportVideo, pickMime, ASPECTS };
 })();

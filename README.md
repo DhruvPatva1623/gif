@@ -26,6 +26,8 @@ self-healing ( incl. a *sleep-time consolidation* cycle) · self-improvement
 
 ![GIF session demo — type a task, watch it run in the transcript, session panel alongside](docs/assets/gif-demo.gif)
 
+**[⬇ Download the GIF demo as .MP4](docs/assets/gif-demo.mp4)** · Make your own in the [MotionLaunch studio](launchvideo/index.html) (Download .MP4 button)
+
 | Compose | Run transcript | Session panel | Doctor |
 |---|---|---|---|
 | ![Compose welcome](docs/assets/gif-compose.png) | ![Run transcript with tools, code block and checker](docs/assets/gif-run.png) | ![Session panel: TODO + FILES](docs/assets/gif-session.png) | ![gif doctor checks](docs/assets/gif-doctor.png) |

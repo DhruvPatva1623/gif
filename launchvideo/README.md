@@ -24,7 +24,7 @@ python -m http.server 8000
 | **Explore** | Prompt-card gallery (search ⌘K, category chips, copy-prompt, remix) |
 | **Templates** | Field-based prompt structures — Launch Film (8 fields), Showreel (6), Real-time 3D (5), Phone Promo, Chart Story, Diagram |
 | **Moves** | Named motion techniques (Hook→Reveal→End card, Kinetic Cascade, Chart Build…) — one click loads the matching template |
-| **Studio** | Fill the fields → live canvas preview (play/scrub) → **Export WebM** (MediaRecorder) or poster PNG; generated agent prompt updates live |
+| **Studio** | Fill the fields → live canvas preview (play/scrub) → **Download .MP4** (WebM fallback where the browser can't record MP4) or poster PNG; generated agent prompt updates live |
 | **Skill & MCP** | Generated `SKILL.md` (storyboard workflow + motion tokens + your project fields) and MCP server config, both copyable/downloadable |
 | **Submit** | Publish your own prompt card to the gallery (stored in localStorage) |
 
