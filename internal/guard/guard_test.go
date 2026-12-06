@@ -53,6 +53,29 @@ func TestResolveThroughSymlinkedRoot(t *testing.T) {
 	}
 }
 
+func TestRunCommandSecretDenied(t *testing.T) {
+	// --approve must not override the secret-file deny-list.
+	for _, cmd := range []string{
+		`type .env`,
+		`Get-Content id_rsa`,
+		`cat nested/server.pem`,
+		`copy .env.production C:\tmp`,
+	} {
+		args, _ := json.Marshal(map[string]string{"command": cmd})
+		d, reason := pol(t, true).Check("run_command", args)
+		if d != Deny {
+			t.Errorf("command %q: want deny, got %v (%s)", cmd, d, reason)
+		}
+	}
+}
+
+func TestRunCommandNormalAllowed(t *testing.T) {
+	d, reason := pol(t, false).Check("run_command", json.RawMessage(`{"command":"go test ./..."}`))
+	if d != Allow {
+		t.Fatalf("normal command denied: %v (%s)", d, reason)
+	}
+}
+
 func TestSymlinkEscapeDenied(t *testing.T) {
 	ws := t.TempDir()
 	outside := t.TempDir()

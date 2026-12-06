@@ -70,6 +70,17 @@ func TestCodeContext(t *testing.T) {
 	}
 }
 
+func TestRunCommandOutputRedacted(t *testing.T) {
+	r := Registry{Root: t.TempDir()}
+	out := call(t, r, "run_command", `{"command":"echo API_KEY=supersecret99"}`)
+	if strings.Contains(out, "supersecret99") {
+		t.Fatalf("secret leaked from run_command output: %q", out)
+	}
+	if !strings.Contains(out, "***redacted***") {
+		t.Fatalf("expected redaction marker, got: %q", out)
+	}
+}
+
 func TestSearchSkipsSecretFiles(t *testing.T) {
 	root := t.TempDir()
 	r := Registry{Root: root}
