@@ -143,6 +143,7 @@ type Model struct {
 	// Persistent session prompt (session_prompt.go)
 	prompt      textarea.Model
 	submitFn    func(task string, images []string, plan bool)
+	resumeFn    func(id string) error
 	autoTask    string
 	cmdState    *commands.State
 	tts         audio.Client

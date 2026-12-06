@@ -42,6 +42,7 @@ type Callbacks struct {
 	Models    func() ([]string, error)
 	Tools     func() string
 	Clear     func()
+	Resume    func(id string) error // load a past run's transcript as context
 }
 
 type Command struct {
@@ -66,6 +67,7 @@ var All = []Command{
 	{"clear", "clear the transcript/output area", "/clear"},
 	{"plan", "toggle plan-and-execute mode", "/plan [on|off]"},
 	{"sessions", "list past runs, or reopen a transcript", "/sessions [run-id]"},
+	{"resume", "load a past run's context into the next task", "/resume <run-id>"},
 	{"run", "run the agent now with a task", "/run <task...>"},
 	{"exit", "quit", "/exit"},
 }
@@ -248,6 +250,17 @@ func Execute(ctx context.Context, st *State, cb Callbacks, line string) (Result,
 		return Result{Output: fmt.Sprintf("plan mode %s (applies to the next task)", state)}, nil
 	case "sessions":
 		return Result{Output: listSessions(st.Workspace, args)}, nil
+	case "resume":
+		if args == "" {
+			return Result{Output: "usage: /resume <run-id> (list ids with /sessions)"}, nil
+		}
+		if cb.Resume == nil {
+			return Result{Output: "resume is not available here; restart with: gif run -resume " + args}, nil
+		}
+		if err := cb.Resume(args); err != nil {
+			return Result{Output: "resume error: " + err.Error()}, nil
+		}
+		return Result{Output: "resumed " + args + ": its transcript is now context for the next task"}, nil
 	case "run":
 		if args == "" {
 			args = st.Task

@@ -848,7 +848,10 @@ func cmdRun(args []string) error {
 					return false
 				}
 			}
-			cfg2.history = append([]llm.Message{}, history...)
+			mu.Lock()
+			hist := append([]llm.Message{}, history...)
+			mu.Unlock()
+			cfg2.history = hist
 			cfg2.eventHook = func(kind string, p map[string]any) {
 				prog.Send(tui.FormatEvent(kind, p))
 			}
@@ -881,7 +884,6 @@ func cmdRun(args []string) error {
 			mu.Lock()
 			lastRes, ranAny = r, true
 			mu.Unlock()
-			history = append(history, llm.Message{Role: "user", Content: task})
 			fin := r.Final
 			if fin == "" {
 				fin = r.Note
@@ -889,10 +891,14 @@ func cmdRun(args []string) error {
 			if len(fin) > 500 {
 				fin = fin[:500]
 			}
-			history = append(history, llm.Message{Role: "assistant", Content: fin})
-			if len(history) > 10 {
-				history = history[len(history)-10:]
+			mu.Lock()
+			history = append(history,
+				llm.Message{Role: "user", Content: task},
+				llm.Message{Role: "assistant", Content: fin})
+			if len(history) > 40 {
+				history = history[len(history)-40:]
 			}
+			mu.Unlock()
 			done := tui.DoneMsg{Status: "error", Note: fmt.Sprint(e)}
 			if e == nil {
 				done = tui.DoneMsg{Status: string(r.Status), Turns: r.Turns, Final: r.Final, Note: r.Note}
@@ -921,7 +927,21 @@ func cmdRun(args []string) error {
 		ttsC, _ := audio.FromEnv(os.Getenv("GIF_TTS_PROVIDER"))
 		sttC, _ := audio.FromEnv(os.Getenv("GIF_STT_PROVIDER"))
 		model := tui.NewRunWithInfo(cancel, provInfo, modelInfo, *task)
-		model.EnableSessionPrompt(cs, ttsC, sttC, submit)
+		resumeFn := func(id string) error {
+			h, prevTask, rerr := loadResume(root, id)
+			if rerr != nil {
+				return rerr
+			}
+			mu.Lock()
+			history = append(history, h...)
+			if len(history) > 40 {
+				history = history[len(history)-40:]
+			}
+			mu.Unlock()
+			fmt.Fprintf(os.Stderr, "resumed %s (%d messages, task: %s)\n", id, len(h), truncate(prevTask, 80))
+			return nil
+		}
+		model.EnableSessionPrompt(cs, ttsC, sttC, submit, resumeFn)
 		prog = tea.NewProgram(model, tea.WithAltScreen())
 		if _, perr := prog.Run(); perr != nil {
 			fmt.Fprintln(os.Stderr, "tui:", perr)

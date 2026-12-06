@@ -37,10 +37,11 @@ func (m *Model) promptBoxH() int { return m.prompt.Height() + 2 }
 // EnableSessionPrompt turns the run screen into a persistent session:
 // prompt focused, attachments from state, optional auto-submit of the
 // preset task (m.task) via Init.
-func (m *Model) EnableSessionPrompt(st *commands.State, tts, stt audio.Client, submit func(task string, images []string, plan bool)) {
+func (m *Model) EnableSessionPrompt(st *commands.State, tts, stt audio.Client, submit func(task string, images []string, plan bool), resume func(id string) error) {
 	m.cmdState = st
 	m.tts, m.stt = tts, stt
 	m.submitFn = submit
+	m.resumeFn = resume
 	m.attachments = append([]string{}, st.Images...)
 	m.focus = focusPrompt
 	m.prompt.Focus() // synchronous: textarea ignores keys until focused
@@ -220,6 +221,12 @@ func (m *Model) sessionSlash(line string) tea.Cmd {
 		Clear: func() {
 			m.transcript.Clear()
 			m.changes.Clear()
+		},
+		Resume: func(id string) error {
+			if m.resumeFn == nil {
+				return fmt.Errorf("no run store in this screen")
+			}
+			return m.resumeFn(id)
 		},
 	}
 	res, err := commands.Execute(context.Background(), m.cmdState, cb, line)
