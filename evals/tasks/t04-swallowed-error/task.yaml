@@ -1,0 +1,4 @@
+goal: Fix Parse in parse.go. It swallows conversion errors and returns (0, nil) for invalid input like "abc". Invalid input must return a non-nil error.
+checker: go test ./...
+script: script.json
+max_turns: 10

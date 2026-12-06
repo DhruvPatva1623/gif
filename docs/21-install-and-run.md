@@ -93,6 +93,8 @@ can set per-repository defaults instead of retyping flags (see
 | `AZURE_OPENAI_ENDPOINT` | Azure OpenAI resource endpoint (with `AZURE_OPENAI_API_KEY`) |
 | `OLLAMA_HOST` | Ollama address override (`host`, `host:port`, or URL) |
 | `GIF_CONTEXT_TOKENS` | Compaction budget (default 100000, `0` = off) |
+| `GIF_EMBED_MODEL`, `GIF_EMBED_BASE_URL`, `GIF_EMBED_MAX_FILES` | Optional local embeddings (e.g. `bge-m3` via Ollama) for hybrid `code_context`; off unless the model is set |
+| `GIF_LSP` | Set to `off` to disable gopls workspace-symbol context (used automatically when gopls is installed) |
 | `GIF_TTS_PROVIDER/MODEL/VOICE`, `GIF_STT_PROVIDER/MODEL`, `GIF_AUDIO_LANG` | Voice setup (docs/14) |
 | `GIF_RECORD_CMD`, `GIF_PLAY_CMD` | Custom mic/player commands (ffmpeg defaults) |
 
@@ -108,6 +110,18 @@ gif doctor -provider ollama -model <tag>      # also flags a stale binary vs ./g
 
 `.goreleaser.yaml` + `.github/workflows/release.yml`: pushing a tag
 `vX.Y.Z` builds Linux/macOS/Windows × amd64/arm64 archives + `checksums.txt`
-and attaches them to a GitHub Release. `ci.yml` runs `go vet` + `go test`
-on every push/PR. Snapshot builds are produced for pre-releases.
-Future packaging (roadmap P2): Winget/Homebrew/Scoop manifests, Docker image.
+and attaches them to a GitHub Release. `ci.yml` runs `go vet` + `go test` on
+every push/PR. Snapshot builds are produced for pre-releases.
+
+Every archive and `checksums.txt` is signed keyless with cosign after the
+release is published; the `.sigstore.json` bundles are uploaded next to the
+artifacts. Verify one with:
+
+```powershell
+cosign verify-blob --bundle gif_0.8.0_windows_amd64.zip.sigstore.json gif_0.8.0_windows_amd64.zip
+```
+
+Installed users can ask for updates without leaving the terminal:
+`gif update -check` (compares against the latest GitHub release; it never
+installs anything by itself). Package-manager manifests (Winget/Homebrew/Scoop)
+are the remaining packaging work.

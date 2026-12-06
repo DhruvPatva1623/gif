@@ -16,11 +16,19 @@ import (
 // OpenAI, DeepSeek, Qwen (compatible-mode), GLM and most other providers via
 // BaseURL — the provider-agnostic seam in doc 04.
 type HTTPClient struct {
-	BaseURL string // e.g. https://api.openai.com/v1  (no trailing slash needed)
-	APIKey  string
-	Model   string
-	Headers map[string]string // extra headers (e.g. OpenRouter X-Title)
-	Client  *http.Client
+	BaseURL  string // e.g. https://api.openai.com/v1  (no trailing slash needed)
+	APIKey   string
+	Model    string
+	Provider string            // canonical provider name (catalog cost lookups)
+	Headers  map[string]string // extra headers (e.g. OpenRouter X-Title)
+	Client   *http.Client
+}
+
+// applyCost fills Usage.CostUSD from catalog pricing for this provider/model.
+func (c *HTTPClient) applyCost(u *Usage) {
+	if info, ok := CatalogLookup(c.Provider, c.Model); ok {
+		u.CostUSD = float64(u.TokensIn)/1e6*info.CostIn + float64(u.TokensOut)/1e6*info.CostOut
+	}
 }
 
 type oaToolCall struct {
@@ -157,6 +165,7 @@ func (c *HTTPClient) Complete(ctx context.Context, req Request) (Response, error
 			TokensOut: parsed.Usage.CompletionTokens,
 		},
 	}
+	c.applyCost(&out.Usage)
 	for _, tc := range m.ToolCalls {
 		out.ToolCalls = append(out.ToolCalls, ToolCall{
 			Name: tc.Function.Name, Args: json.RawMessage(tc.Function.Arguments),
@@ -256,6 +265,7 @@ func (c *HTTPClient) CompleteStream(ctx context.Context, req Request, onDelta fu
 		return Response{}, fmt.Errorf("llm stream: %w", err)
 	}
 	out := Response{Text: text.String(), Usage: usage}
+	c.applyCost(&out.Usage)
 	for _, idx := range order {
 		a := calls[idx]
 		out.ToolCalls = append(out.ToolCalls, ToolCall{Name: a.name.String(), Args: json.RawMessage(a.args.String())})

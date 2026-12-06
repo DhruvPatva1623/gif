@@ -31,6 +31,9 @@ func (d Decision) String() string {
 type Policy struct {
 	Root               string // absolute workspace root
 	ApproveDestructive bool   // CLI --approve: Ask becomes Allow (still audited)
+	// ExtraTools are names of external MCP/plugin tools allowed by the policy
+	// (their arguments are opaque to the workspace path checks).
+	ExtraTools map[string]bool
 }
 
 var destructive = []string{
@@ -45,7 +48,11 @@ var secretNames = map[string]bool{
 	"credentials": true, ".git-credentials": true, ".netrc": true,
 }
 
-func isSecret(base string) bool {
+// IsSecret reports whether a base filename looks like a credential store.
+// Tools must apply this per file, not only to the requested path: a directory
+// walk (search) would otherwise read .env or id_rsa files it is denied direct
+// access to.
+func IsSecret(base string) bool {
 	b := strings.ToLower(base)
 	if secretNames[b] || strings.HasPrefix(b, ".env.") {
 		return true
@@ -98,11 +105,22 @@ func evalPathForWrite(abs string) string {
 	if e, err := filepath.EvalSymlinks(abs); err == nil {
 		return e
 	}
-	parent := filepath.Dir(abs)
-	if e, err := filepath.EvalSymlinks(parent); err == nil {
-		return filepath.Join(e, filepath.Base(abs))
+	// Walk up to the nearest existing ancestor (e.g. /var on macOS is a
+	// symlink to /private/var, and the target's parent may not exist yet),
+	// evaluate it, then re-join the remaining suffix.
+	dir := filepath.Dir(abs)
+	suffix := filepath.Base(abs)
+	for {
+		if e, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(e, suffix)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return abs
+		}
+		suffix = filepath.Join(filepath.Base(dir), suffix)
+		dir = parent
 	}
-	return abs
 }
 
 func argString(args json.RawMessage, keys ...string) string {
@@ -130,7 +148,7 @@ func (p Policy) Check(tool string, args json.RawMessage) (Decision, string) {
 		if err != nil {
 			return Deny, err.Error()
 		}
-		if isSecret(filepath.Base(abs)) {
+		if IsSecret(filepath.Base(abs)) {
 			return Deny, "secret-looking file is off limits: " + filepath.Base(abs)
 		}
 		return Allow, "inside workspace"
@@ -148,6 +166,9 @@ func (p Policy) Check(tool string, args json.RawMessage) (Decision, string) {
 	case "run_tests", "git_diff", "git_status":
 		return Allow, "read-only tool"
 	default:
+		if p.ExtraTools[tool] {
+			return Allow, "external MCP/plugin tool (registered)"
+		}
 		return Deny, "unknown tool: " + tool
 	}
 }

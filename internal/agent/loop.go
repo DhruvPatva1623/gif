@@ -18,7 +18,10 @@ import (
 // lives in the caller, see cmd/gif gatedTool).
 type ToolFunc func(ctx context.Context, call llm.ToolCall) (string, error)
 
-type Budget struct{ MaxTurns int }
+type Budget struct {
+	MaxTurns   int
+	MaxCostUSD float64 // >0: stop (partial) when cumulative estimated cost exceeds this
+}
 
 type Status string
 
@@ -55,6 +58,11 @@ type Options struct {
 	SystemAppend     string        // e.g. sleep-consolidation lessons context
 	History          []llm.Message // prior session turns (user/assistant), oldest first
 	MaxContextTokens int           // >0: compact middle history beyond this estimate (0 = off)
+	// Ablation switches (eval harness): disable individual healing layers
+	// to measure their contribution. Zero values = healing on (default).
+	NoRetry     bool // no transient-error retries in completeWithRetry
+	NoLoopBlock bool // repeated identical calls warn+execute instead of blocking
+	NoDetail    bool // checker pass/fail only; output not fed back to the model
 	// OnDelta, when set, streams content fragments from providers that
 	// implement llm.StreamingClient (TUI transcript). Display only: the
 	// final llm event is what gets recorded.
@@ -87,7 +95,11 @@ func RunWithOptions(ctx context.Context, client llm.Client, task string, budget 
 	msgs = append(msgs, llm.Message{Role: "user", Content: task, Images: opts.Images})
 	check := func() (bool, string) {
 		if opts.VerifyDetail != nil {
-			return opts.VerifyDetail(ctx)
+			passed, detail := opts.VerifyDetail(ctx)
+			if opts.NoDetail {
+				return passed, ""
+			}
+			return passed, detail
 		}
 		if opts.Verify != nil {
 			return opts.Verify(ctx), ""
@@ -98,6 +110,7 @@ func RunWithOptions(ctx context.Context, client llm.Client, task string, budget 
 	var lastHash string
 	consec := 0
 	emptyStreak := 0
+	cumCostUSD := 0.0
 	blocked := map[string]int{} // call-hash -> last turn it stays blocked
 	for turn := 1; turn <= budget.MaxTurns; turn++ {
 		resp, err := completeWithRetry(ctx, client, llm.Request{System: system, Messages: msgs, Tools: opts.Tools}, opts, turn)
@@ -110,7 +123,13 @@ func RunWithOptions(ctx context.Context, client llm.Client, task string, budget 
 			toolNames = append(toolNames, tc.Name)
 		}
 		opts.emit("llm", map[string]any{"turn": turn, "text": resp.Text, "tool_calls": toolNames,
-			"tokens_in": resp.Usage.TokensIn, "tokens_out": resp.Usage.TokensOut})
+			"tokens_in": resp.Usage.TokensIn, "tokens_out": resp.Usage.TokensOut, "cost_usd": resp.Usage.CostUSD})
+		cumCostUSD += resp.Usage.CostUSD
+		if budget.MaxCostUSD > 0 && cumCostUSD > budget.MaxCostUSD {
+			opts.emit("heal", map[string]any{"turn": turn, "action": "cost_budget_exceeded", "cost_usd": cumCostUSD})
+			return Result{Status: StatusPartial, Turns: turn,
+				Note: fmt.Sprintf("cost budget exceeded ($%.4f > $%.4f) — partial handoff; raise -max-usd or use a cheaper model (gif models)", cumCostUSD, budget.MaxCostUSD)}, nil
+		}
 		// Empty-response guard: 3 consecutive empty replies means the model
 		// almost certainly cannot tool-call (tiny/embedding/wrong model) —
 		// stop with a diagnostic instead of burning the whole budget.
@@ -147,6 +166,17 @@ func RunWithOptions(ctx context.Context, client llm.Client, task string, budget 
 			if until, isBlocked := blocked[h]; isBlocked && turn <= until {
 				out = fmt.Sprintf("tool %s temporarily blocked: you already called it identically several times with no progress. Call a DIFFERENT tool now (e.g. write_file with the corrected content) or finish.", call.Name)
 				opts.emit("heal", map[string]any{"turn": turn, "action": "loop_blocked", "tool": call.Name})
+			} else if h == lastHash && opts.NoLoopBlock {
+				// Ablation: warn only, still execute (measures loop-block value).
+				opts.emit("heal", map[string]any{"turn": turn, "action": "loop_detected_noheal", "tool": call.Name})
+				if opts.Tool != nil {
+					out, err = opts.Tool(ctx, call)
+					if err != nil {
+						out = fmt.Sprintf("tool error (%s): %v", call.Name, err)
+					}
+				} else {
+					out = "no tool executor wired"
+				}
 			} else if h == lastHash {
 				consec++
 				if consec >= 2 {
@@ -195,7 +225,11 @@ func RunWithOptions(ctx context.Context, client llm.Client, task string, budget 
 // errors (healing L0, doc 06). Non-transient errors return immediately.
 func completeWithRetry(ctx context.Context, client llm.Client, req llm.Request, opts Options, turn int) (llm.Response, error) {
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	attempts := 3
+	if opts.NoRetry {
+		attempts = 1
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
 		var resp llm.Response
 		var err error
 		// Stream only the first attempt: a retry after a partial stream would
@@ -213,7 +247,7 @@ func completeWithRetry(ctx context.Context, client llm.Client, req llm.Request, 
 			return resp, nil
 		}
 		lastErr = err
-		if attempt == 2 || !isTransientLLMError(err) || ctx.Err() != nil {
+		if attempt == attempts-1 || !isTransientLLMError(err) || ctx.Err() != nil {
 			return resp, err
 		}
 		opts.emit("heal", map[string]any{"action": "llm_retry", "attempt": attempt + 1, "error": err.Error()})

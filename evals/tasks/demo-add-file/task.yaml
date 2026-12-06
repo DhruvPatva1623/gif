@@ -1,0 +1,4 @@
+goal: Cube calls Square, but Square does not exist yet. Create it in a new file, run the tests, and make sure they pass.
+checker: go test ./...
+script: script.json
+max_turns: 8

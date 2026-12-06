@@ -181,7 +181,7 @@ func ResolveClientWithBase(providerName, model, baseOverride string) (*HTTPClien
 	if p.KeyNeeded && key == "" && !overridden {
 		return nil, p, fmt.Errorf("no API key for %s: set %s (or GIF_LLM_API_KEY)", p.Label, strings.Join(p.KeyEnvs, " or "))
 	}
-	c := &HTTPClient{BaseURL: base, APIKey: key, Model: model}
+	c := &HTTPClient{BaseURL: base, APIKey: key, Model: model, Provider: p.Name}
 	if p.AuthHeader != "" && key != "" {
 		c.Headers = map[string]string{p.AuthHeader: key}
 		c.APIKey = "" // don't also send Authorization: Bearer

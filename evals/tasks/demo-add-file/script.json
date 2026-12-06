@@ -1,0 +1,18 @@
+[
+  {
+    "Text": "Cube depends on a missing Square helper. I'll add square.go.",
+    "ToolCalls": [
+      {
+        "Name": "write_file",
+        "Args": {"path": "square.go", "content": "package demo\n\n// Square returns n*n.\nfunc Square(n int) int { return n * n }\n"}
+      }
+    ]
+  },
+  {
+    "Text": "Now verify the package builds and the tests pass.",
+    "ToolCalls": [
+      { "Name": "run_tests", "Args": {} }
+    ]
+  },
+  { "Text": "Square is in place and the tests pass." }
+]

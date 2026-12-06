@@ -1,6 +1,41 @@
 package main
 
-import "testing"
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/KunjShah95/gif/internal/guard"
+	"github.com/KunjShah95/gif/internal/llm"
+	"github.com/KunjShah95/gif/internal/store"
+)
+
+func TestLoadResumeRejectsPathTraversal(t *testing.T) {
+	for _, id := range []string{"../..", `..\..\x`, "a/b"} {
+		if _, _, err := loadResume(t.TempDir(), id); err == nil {
+			t.Errorf("loadResume(%q) accepted a path-traversal id", id)
+		}
+	}
+}
+
+func TestMCPHTTPListenDefaultsToLoopback(t *testing.T) {
+	t.Setenv("GIF_MCP_HTTP_TOKEN", "")
+	addr, token, err := mcpHTTPListen(":8765")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if addr != "127.0.0.1:8765" || token != "" {
+		t.Fatalf("addr=%q token=%q", addr, token)
+	}
+	if _, _, err := mcpHTTPListen("0.0.0.0:8765"); err == nil {
+		t.Fatal("public bind without a token should be refused")
+	}
+	t.Setenv("GIF_MCP_HTTP_TOKEN", "s3cret")
+	if _, token, err := mcpHTTPListen("0.0.0.0:8765"); err != nil || token != "s3cret" {
+		t.Fatalf("public bind with token: token=%q err=%v", token, err)
+	}
+}
 
 // Permanent end-to-end harness test: scripted fake LLM fixes the buggy
 // demo repo through policy-gated tools, checker (go test ./...) verifies.
@@ -11,5 +46,55 @@ func TestEvalDemoFixadd(t *testing.T) {
 	}
 	if !ok {
 		t.Fatalf("demo-fixadd failed: status=%s turns=%d", status, turns)
+	}
+}
+
+// A policy Ask decision must go through the interactive approver when one is
+// wired (TUI), and a denial must never execute the tool.
+func TestGatedUsesApprovalCallback(t *testing.T) {
+	root := t.TempDir()
+	st, err := store.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := st.NewRun("approval test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := guard.Policy{Root: root}
+	call := llm.ToolCall{Name: "run_command", Args: json.RawMessage(`{"command":"curl https://example.com"}`)}
+
+	var asked bool
+	executed := false
+	exec := func(context.Context, llm.ToolCall) (string, error) {
+		executed = true
+		return "executed", nil
+	}
+
+	// Approve: callback is asked and the tool runs.
+	fn := gated(runID, st, pol, root, false, func(tool, reason, args string) bool {
+		asked = true
+		if tool != "run_command" || reason == "" {
+			t.Errorf("approver got tool=%q reason=%q", tool, reason)
+		}
+		return true
+	}, exec)
+	out, err := fn(context.Background(), call)
+	if err != nil || !asked || !executed || out != "executed" {
+		t.Fatalf("approve path: out=%q err=%v asked=%v executed=%v", out, err, asked, executed)
+	}
+
+	// Deny: callback is asked, the tool must not run.
+	asked, executed = false, false
+	fn = gated(runID, st, pol, root, false, func(string, string, string) bool {
+		asked = true
+		return false
+	}, exec)
+	out, err = fn(context.Background(), call)
+	if err != nil || !asked || executed {
+		t.Fatalf("deny path: out=%q err=%v asked=%v executed=%v", out, err, asked, executed)
+	}
+	if !strings.Contains(out, "denied") {
+		t.Fatalf("denial should be reported to the model, got %q", out)
 	}
 }

@@ -56,6 +56,9 @@ func cmdSessions(args []string) error {
 // loadResume reconstructs conversational history from a past run's local
 // transcript so a new run can continue where it stopped.
 func loadResume(root, runID string) ([]llm.Message, string, error) {
+	if !store.ValidRunID(runID) {
+		return nil, "", fmt.Errorf("invalid run id %q (list ids with: gif sessions)", runID)
+	}
 	st, err := store.Open(root)
 	if err != nil {
 		return nil, "", err

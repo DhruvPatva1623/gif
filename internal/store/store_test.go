@@ -2,6 +2,21 @@ package store
 
 import "testing"
 
+func TestValidRunID(t *testing.T) {
+	ok := []string{"20261206-193000-abcd1234", "run_1", "a.b"}
+	bad := []string{"", "..", "../../etc", "a/b", `a\b`, "a b", "x..y"}
+	for _, id := range ok {
+		if !ValidRunID(id) {
+			t.Errorf("ValidRunID(%q) = false, want true", id)
+		}
+	}
+	for _, id := range bad {
+		if ValidRunID(id) {
+			t.Errorf("ValidRunID(%q) = true, want false", id)
+		}
+	}
+}
+
 func TestEventTap(t *testing.T) {
 	st, err := Open(t.TempDir())
 	if err != nil {

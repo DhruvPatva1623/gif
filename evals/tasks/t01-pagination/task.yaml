@@ -1,0 +1,4 @@
+goal: Fix Page in page.go. It is off by one: pages skip the first item of each page. Return the correct slice for the requested page.
+checker: go test ./...
+script: script.json
+max_turns: 10

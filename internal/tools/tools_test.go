@@ -3,6 +3,8 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -68,11 +70,63 @@ func TestCodeContext(t *testing.T) {
 	}
 }
 
+func TestSearchSkipsSecretFiles(t *testing.T) {
+	root := t.TempDir()
+	r := Registry{Root: root}
+	// Write secret files directly: write_file correctly refuses them, but a
+	// pre-existing repo may already contain them.
+	secrets := map[string]string{
+		".env":                                "API_TOKEN=leaked-secret-marker\n",
+		".env.production":                     "API_TOKEN=leaked-secret-marker\n",
+		"id_rsa":                              "leaked-secret-marker\n",
+		filepath.Join("nested", "server.pem"): "leaked-secret-marker\n",
+	}
+	for name, body := range secrets {
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := call(t, r, "write_file", `{"path":"app.go","content":"// leaked-secret-marker is only a normal comment\npackage app\n"}`); !strings.Contains(got, "wrote") {
+		t.Fatalf("write_file: %q", got)
+	}
+
+	got := call(t, r, "search", `{"query":"leaked-secret-marker"}`)
+	if !strings.Contains(got, "app.go:1") {
+		t.Fatalf("normal file should still match, got:\n%s", got)
+	}
+	for _, secret := range []string{".env:", ".env.production:", "id_rsa:", "server.pem:"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("search leaked secret file %q:\n%s", secret, got)
+		}
+	}
+}
+
 func TestEscapeRejected(t *testing.T) {
 	r := Registry{Root: t.TempDir()}
 	if _, err := r.Call(context.Background(), llm.ToolCall{
 		Name: "write_file", Args: json.RawMessage(`{"path":"../evil.txt","content":"x"}`),
 	}); err == nil {
 		t.Fatal("want escape error")
+	}
+}
+
+func TestRunCommandAndUnknownTool(t *testing.T) {
+	r := Registry{Root: t.TempDir()}
+	if got := call(t, r, "run_command", `{"command":"echo gif-ok"}`); !strings.Contains(got, "gif-ok") {
+		t.Fatalf("run_command got %q", got)
+	}
+	if _, err := r.Call(context.Background(), llm.ToolCall{Name: "does_not_exist", Args: json.RawMessage(`{}`)}); err == nil {
+		t.Fatal("unknown tool should error")
+	}
+}
+
+func TestReadMissingFile(t *testing.T) {
+	r := Registry{Root: t.TempDir()}
+	if _, err := r.Call(context.Background(), llm.ToolCall{Name: "read_file", Args: json.RawMessage(`{"path":"nope.txt"}`)}); err == nil {
+		t.Fatal("reading a missing file should error")
 	}
 }
