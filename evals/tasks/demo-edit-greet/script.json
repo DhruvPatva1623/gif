@@ -1,0 +1,19 @@
+[
+  {
+    "Text": "Let me find Greet first.",
+    "ToolCalls": [
+      { "Name": "search", "Args": {"query": "func Greet"} },
+      { "Name": "read_file", "Args": {"path": "greet.go"} }
+    ]
+  },
+  {
+    "Text": "Found it. The greeting string is wrong; I'll make a surgical edit.",
+    "ToolCalls": [
+      {
+        "Name": "edit_file",
+        "Args": {"path": "greet.go", "old": "return \"Hi, \" + name", "new": "return \"Hello, \" + name"}
+      }
+    ]
+  },
+  { "Text": "Greet now says Hello; tests should pass." }
+]

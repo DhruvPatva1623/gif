@@ -145,7 +145,7 @@ func absRoot(ws string) (string, error) {
 
 // gated wraps raw tool execution with policy + audit + checkpoint + one
 // retry for non-mutating failures (healing L0/L1/L3 wiring, doc 06).
-func gated(runID string, st *store.Store, pol guard.Policy, root string, prompt bool, exec agent.ToolFunc) agent.ToolFunc {
+func gated(runID string, st *store.Store, pol guard.Policy, root string, prompt bool, approveFn func(tool, reason, args string) bool, exec agent.ToolFunc) agent.ToolFunc {
 	seq := 0
 	return func(ctx context.Context, call llm.ToolCall) (string, error) {
 		dec, reason := pol.Check(call.Name, call.Args)
@@ -155,12 +155,18 @@ func gated(runID string, st *store.Store, pol guard.Policy, root string, prompt 
 			return fmt.Sprintf("policy denied (%s): %s. Choose a different approach.", call.Name, reason), nil
 		}
 		if dec == guard.Ask {
-			if !prompt {
-				return "policy: needs approval but prompts are disabled (TUI/non-interactive). Re-run with -approve if intended.", nil
+			approved := false
+			switch {
+			case approveFn != nil:
+				approved = approveFn(call.Name, reason, truncate(string(call.Args), 300))
+			case prompt:
+				fmt.Fprintf(os.Stderr, "\n[policy] %s: %s\n  args: %s\n  approve? [y/N] ", call.Name, reason, truncate(string(call.Args), 300))
+				line, _ := stdinReader.ReadString('\n')
+				approved = strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "y")
+			default:
+				return "policy: needs approval but prompts are disabled (non-interactive). Re-run with -approve if intended.", nil
 			}
-			fmt.Fprintf(os.Stderr, "\n[policy] %s: %s\n  args: %s\n  approve? [y/N] ", call.Name, reason, truncate(string(call.Args), 300))
-			line, _ := stdinReader.ReadString('\n')
-			if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "y") {
+			if !approved {
 				return "policy: human denied this action. Choose a different approach.", nil
 			}
 		}
@@ -398,6 +404,7 @@ type runConfig struct {
 	history          []llm.Message
 	maxContextTokens int
 	onDelta          func(turn int, text string) // stream fragments to the TUI
+	approveFn        func(tool, reason, args string) bool
 }
 
 func runAgent(ctx context.Context, cfg runConfig, client llm.Client, task string) (agent.Result, error) {
@@ -433,7 +440,7 @@ func runAgent(ctx context.Context, cfg runConfig, client llm.Client, task string
 		History:          cfg.history,
 		MaxContextTokens: cfg.maxContextTokens,
 		OnDelta:          cfg.onDelta,
-		Tool:             gated(cfg.runID, cfg.st, cfg.policy, cfg.root, cfg.prompt, execFn),
+		Tool:             gated(cfg.runID, cfg.st, cfg.policy, cfg.root, cfg.prompt, cfg.approveFn, execFn),
 		VerifyDetail:     verifierWithDetail(cfg.root, cfg.checker, cfg.st, cfg.runID),
 		CheckAfterTurns:  true,
 		OnEvent: func(kind string, p map[string]any) {
@@ -637,7 +644,7 @@ func cmdRun(args []string) error {
 		var lastRes agent.Result
 		ranAny := false
 		history := append([]llm.Message{}, resumeHistory...)
-		submit := func(task string, imgPaths []string) {
+		submit := func(task string, imgPaths []string, plan bool) {
 			runID2, serr := st.NewRun(task)
 			if serr != nil {
 				go prog.Send(tui.DoneMsg{Status: "error", Note: serr.Error()})
@@ -648,6 +655,8 @@ func cmdRun(args []string) error {
 				go prog.Send(tui.DoneMsg{Status: "error", Note: lerr.Error()})
 				return
 			}
+			rctx, cancel2 := context.WithTimeout(context.Background(), 20*time.Minute)
+			defer cancel2()
 			cfg2 := cfg
 			cfg2.runID = runID2
 			cfg2.images = imgs
@@ -658,13 +667,44 @@ func cmdRun(args []string) error {
 			cfg2.onDelta = func(turn int, text string) {
 				prog.Send(tui.FormatEvent("llm_delta", map[string]any{"turn": turn, "text": text}))
 			}
+			cfg2.approveFn = func(tool, reason, args string) bool {
+				reply := make(chan bool, 1)
+				prog.Send(tui.ApprovalMsg{Tool: tool, Reason: reason, Args: args, Reply: reply})
+				select {
+				case ok := <-reply:
+					return ok
+				case <-rctx.Done():
+					return false
+				}
+			}
 			cfg2.history = append([]llm.Message{}, history...)
 			cfg2.eventHook = func(kind string, p map[string]any) {
 				prog.Send(tui.FormatEvent(kind, p))
 			}
-			rctx, cancel2 := context.WithTimeout(context.Background(), 20*time.Minute)
-			defer cancel2()
-			r, e := runAgent(rctx, cfg2, client, task)
+			var r agent.Result
+			var e error
+			if plan {
+				var planOut agent.PlanResult
+				planOut, e = agent.RunPlan(rctx, client, task, func(ctx2 context.Context, brief string, idx int) (agent.Result, error) {
+					subID, serr := st.NewRun(brief)
+					if serr != nil {
+						return agent.Result{}, serr
+					}
+					cfg3 := cfg2
+					cfg3.runID = subID
+					return runAgent(ctx2, cfg3, client, brief)
+				}, func(kind string, p map[string]any) {
+					_ = st.Event(runID2, kind, p)
+					prog.Send(tui.FormatEvent(kind, p))
+				})
+				note := fmt.Sprintf("plan: %d/%d steps done", planOut.CompletedAt, len(planOut.Steps))
+				if planOut.Status != agent.StatusDone {
+					note += " (partial handoff)"
+				}
+				r = agent.Result{Status: planOut.Status, Turns: planOut.TotalTurns, Final: planOut.Final, Note: note}
+			} else {
+				r, e = runAgent(rctx, cfg2, client, task)
+			}
 			_ = st.Event(runID2, "finished", map[string]any{"status": string(r.Status), "turns": r.Turns, "note": r.Note})
 			mu.Lock()
 			lastRes, ranAny = r, true

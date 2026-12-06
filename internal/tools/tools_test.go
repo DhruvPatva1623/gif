@@ -76,3 +76,20 @@ func TestEscapeRejected(t *testing.T) {
 		t.Fatal("want escape error")
 	}
 }
+
+func TestRunCommandAndUnknownTool(t *testing.T) {
+	r := Registry{Root: t.TempDir()}
+	if got := call(t, r, "run_command", `{"command":"echo gif-ok"}`); !strings.Contains(got, "gif-ok") {
+		t.Fatalf("run_command got %q", got)
+	}
+	if _, err := r.Call(context.Background(), llm.ToolCall{Name: "does_not_exist", Args: json.RawMessage(`{}`)}); err == nil {
+		t.Fatal("unknown tool should error")
+	}
+}
+
+func TestReadMissingFile(t *testing.T) {
+	r := Registry{Root: t.TempDir()}
+	if _, err := r.Call(context.Background(), llm.ToolCall{Name: "read_file", Args: json.RawMessage(`{"path":"nope.txt"}`)}); err == nil {
+		t.Fatal("reading a missing file should error")
+	}
+}

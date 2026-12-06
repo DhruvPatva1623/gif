@@ -64,6 +64,22 @@ type DoneMsg struct {
 	Note   string
 }
 
+// ApprovalMsg asks the session screen to approve a policy-Ask tool call.
+// The agent goroutine blocks on Reply until the user answers (or the run
+// context is cancelled). Reply is buffered by the sender.
+type ApprovalMsg struct {
+	Tool   string
+	Reason string
+	Args   string
+	Reply  chan<- bool
+}
+
+// approvalState is the pending dialog rendered above the transcript.
+type approvalState struct {
+	tool, reason, args string
+	reply              chan<- bool
+}
+
 // colorizeDiff renders diff-ish text: full Diff renderer when it contains a
 // hunk, otherwise +/- line coloring.
 func colorizeDiff(text string) string {
@@ -123,9 +139,10 @@ type Model struct {
 	planCurrent  int
 	changedFiles []string
 	stream       string // accumulated text of the in-flight streamed reply
+	approval     *approvalState
 	// Persistent session prompt (session_prompt.go)
 	prompt      textarea.Model
-	submitFn    func(task string, images []string)
+	submitFn    func(task string, images []string, plan bool)
 	autoTask    string
 	cmdState    *commands.State
 	tts         audio.Client
@@ -200,8 +217,9 @@ func (m Model) Init() tea.Cmd {
 	if m.autoTask != "" && m.submitFn != nil {
 		task, fn := m.autoTask, m.submitFn
 		imgs := append([]string{}, m.attachments...)
+		plan := m.cmdState != nil && m.cmdState.Plan
 		cmds = append(cmds, func() tea.Msg {
-			fn(task, imgs)
+			fn(task, imgs, plan)
 			return nil
 		})
 	}
@@ -282,6 +300,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	case EventMsg:
 		m.onEvent(msg)
+		return m, nil
+	case ApprovalMsg:
+		m.approval = &approvalState{tool: msg.Tool, reason: msg.Reason, args: msg.Args, reply: msg.Reply}
 		return m, nil
 	case DoneMsg:
 		return m, m.onDone(msg)
@@ -478,6 +499,19 @@ func firstLine(s string) string {
 
 func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	k := msg.String()
+	// A pending approval owns the keyboard until it is answered.
+	if m.approval != nil {
+		switch k {
+		case "y", "Y", "enter":
+			m.resolveApproval(true)
+		case "n", "N", "esc":
+			m.resolveApproval(false)
+		case "ctrl+c":
+			m.resolveApproval(false)
+			return m.quit()
+		}
+		return m, nil
+	}
 	// Global keys first (OpenTUI: global keypress listeners precede focus).
 	if k == "ctrl+c" {
 		return m.quit()
@@ -547,6 +581,19 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.transcript.Append(fmt.Sprintf("🖼 image attached (next run): %s", p))
 	}
 	return m, nil
+}
+
+// resolveApproval answers the pending dialog (non-blocking send: the agent
+// may already have been cancelled).
+func (m *Model) resolveApproval(ok bool) {
+	if m.approval == nil {
+		return
+	}
+	select {
+	case m.approval.reply <- ok:
+	default:
+	}
+	m.approval = nil
 }
 
 func (m Model) quit() (tea.Model, tea.Cmd) {
@@ -751,7 +798,29 @@ func (m Model) View() string {
 	}
 	view := lipgloss.JoinVertical(lipgloss.Left, head, main, foot)
 	view = overlayToast(view, m.toast, m.toastErr, w)
+	view = m.overlayApproval(view, w)
 	return overlayConsole(view, &m.console, w, h)
+}
+
+// overlayApproval draws the policy-Ask dialog centered near the top. The
+// agent goroutine is blocked until the user picks y or n.
+func (m Model) overlayApproval(view string, w int) string {
+	if m.approval == nil || w < 30 {
+		return view
+	}
+	bw := min(w-4, 88)
+	inner := bw - 4
+	body := []string{
+		fg(theme.Muted).Render("tool   ") + fg(theme.Accent).Bold(true).Render(m.approval.tool),
+		fg(theme.Muted).Render("reason ") + fg(theme.Text).Render(truncate(m.approval.reason, inner-7)),
+		fg(theme.Muted).Render("args   ") + fg(theme.Faint).Render(truncate(m.approval.args, inner-7)),
+		"",
+		fg(theme.Success).Bold(true).Render("y approve") + fg(theme.Faint).Render("   ·   ") + fg(theme.Error).Bold(true).Render("n / esc deny"),
+	}
+	box := Box(strings.Join(body, "\n"), bw, len(body)+2, BoxOpts{
+		Title: "Approve tool call?", BorderStyle: "rounded", BorderColor: theme.Warn, PadX: 1,
+	})
+	return Overlay(view, box, max(0, (w-bw)/2), 2)
 }
 
 // keyHints renders "key label" pairs for the status bar.

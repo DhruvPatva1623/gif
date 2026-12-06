@@ -1,0 +1,4 @@
+goal: Sub in sub.go currently adds; it must return a-b. All tests must pass.
+checker: go test ./...
+script: script.json
+max_turns: 8

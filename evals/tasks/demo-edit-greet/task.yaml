@@ -1,0 +1,4 @@
+goal: Greet should say "Hello, <name>" but currently says "Hi, <name>". Use search/read to locate it, then make the smallest edit. All tests must pass.
+checker: go test ./...
+script: script.json
+max_turns: 8

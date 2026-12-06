@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/KunjShah95/gif/internal/config"
 	"github.com/KunjShah95/gif/internal/llm"
 )
 
@@ -68,8 +69,22 @@ func cmdDoctor(args []string) error {
 		}
 	}
 
-	// 2. Provider + key.
+	// 2. Provider + key. A workspace gif.yaml supplies defaults when no
+	// flag/env is set (same precedence as `gif run`).
+	prof, profErr := config.Load(*ws)
 	pname := providerName(*providerF)
+	if *providerF == "" && os.Getenv("GIF_PROVIDER") == "" && prof.Provider != "" {
+		pname = prof.Provider
+	}
+	model := modelName(*modelF)
+	if *modelF == "" && os.Getenv("GIF_LLM_MODEL") == "" && prof.Model != "" {
+		model = prof.Model
+	}
+	if profErr != nil {
+		warn("profile", "gif.yaml could not be read: "+profErr.Error(), "fix the YAML or remove the file")
+	} else if _, err := os.Stat(filepath.Join(*ws, "gif.yaml")); err == nil {
+		pass("profile", fmt.Sprintf("gif.yaml: provider=%s model=%s", orDash(prof.Provider), orDash(prof.Model)))
+	}
 	p, ok := llm.Lookup(pname)
 	if !ok {
 		fail("provider", pname+" not found", "run `gif providers` for valid names")
@@ -88,7 +103,6 @@ func cmdDoctor(args []string) error {
 	}
 
 	// 3. Endpoint / model reachability.
-	model := modelName(*modelF)
 	if ok {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -213,11 +227,9 @@ func cmdDoctor(args []string) error {
 	return nil
 }
 
-func anyEnvSet(names []string) bool {
-	for _, n := range names {
-		if os.Getenv(n) != "" {
-			return true
-		}
+func orDash(s string) string {
+	if s == "" {
+		return "-"
 	}
-	return false
+	return s
 }

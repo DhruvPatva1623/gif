@@ -23,21 +23,22 @@
 | #9 `gif.yaml` profiles | `internal/config` reads provider/model/base_url/checker/max_turns/context_tokens/approve/system_append with flag > env > file precedence | `internal/config` tests |
 | Provider connectivity | Registry expanded (Azure, Together, Fireworks, Cerebras, Perplexity, Cohere, GitHub Models, Hugging Face, vLLM, llama.cpp, LiteLLM), Azure `api-key` auth + endpoint env, fixed xAI host (`api.x.ai`) | `internal/llm/providers_test.go` |
 | Local-only data | `gif privacy` command, docs/23; all state remains under `<ws>/.gif` + user config dir | manual / docs |
+| #1 interactive approvals | policy `Ask` now opens a TUI dialog (`y` approve / `n` deny) via `tui.ApprovalMsg`; the agent goroutine blocks until answered or cancelled | `internal/tui/approval_test.go`, `cmd/gif` gated test |
+| #12 `-plan` in the TUI | `/plan` toggles plan mode and the next submit runs planner + per-step workers with streamed events | `internal/tui/approval_test.go` plan test |
 
-Still open from the list below: the in-TUI `/sessions` picker, interactive
-approval overlay, git-based checkpoints, full T01–T20 ablations.
+Still open from the list below: the in-TUI `/sessions` picker, git-based checkpoints, full T01–T20 ablations.
 
 ## P1 — next (highest user impact)
 
-1. **Interactive approvals in the TUI** — policy `Ask` currently denies in
-   TUI mode; needs an approval overlay (y/n) wired through a channel from
-   the gated tool wrapper to the Bubble Tea model. *Why:* destructive-but-
-   legitimate commands (installs, deletes) are impossible in TUI today.
+1. **Interactive approvals in the TUI** — ✅ done: policy `Ask` opens an
+   approval overlay wired through `tui.ApprovalMsg` from the gated tool
+   wrapper to the Bubble Tea model.
 2. **Streaming LLM responses** — ✅ done for OpenAI-compatible providers
    (SSE into the TUI transcript). Ollama's native client still returns whole
    turns; wire its stream next.
 3. **Session resume in TUI** — ✅ CLI `gif sessions` + `-resume` (plain and
-   TUI). Remaining: a `/sessions` picker inside the session screen.
+   TUI) and `/sessions <id>` transcript viewer. Remaining: a picker that
+   reopens a run inside the session screen.
 4. **Git-based checkpoints** — replaces full-tree copies (faster, handles
    large repos, integrates with `gif restore` UI).
 5. **Full T01–T20 suite + ablations** — remaining golden tasks as real

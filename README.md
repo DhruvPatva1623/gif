@@ -133,7 +133,9 @@ docs/                  this documentation set
 - [x] **post-0.7.0 batch (unreleased):** provider registry expanded (Azure/Together/
   Fireworks/Cerebras/Perplexity/Cohere/GitHub Models/Hugging Face/vLLM/llama.cpp/
   LiteLLM + xAI host fix), SSE streaming into the TUI transcript, `gif sessions`
-  + `gif run -resume`, optional `gif.yaml` repo profiles, `gif privacy` (docs/23)
+  + `gif run -resume`, optional `gif.yaml` repo profiles, `gif privacy` (docs/23),
+  interactive TUI approvals for policy `Ask`, `/plan` in the session screen, and
+  a 4-task golden eval suite (see [CHANGELOG.md](CHANGELOG.md))
 - [ ] Phases 2–7 (healing L2/L4 experiments, RAG, supervisor/A2A-lite, sleep cycle,
   full ablations) — see docs/10-roadmap-risks-timeline.md
 

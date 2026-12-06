@@ -37,7 +37,7 @@ func (m *Model) promptBoxH() int { return m.prompt.Height() + 2 }
 // EnableSessionPrompt turns the run screen into a persistent session:
 // prompt focused, attachments from state, optional auto-submit of the
 // preset task (m.task) via Init.
-func (m *Model) EnableSessionPrompt(st *commands.State, tts, stt audio.Client, submit func(task string, images []string)) {
+func (m *Model) EnableSessionPrompt(st *commands.State, tts, stt audio.Client, submit func(task string, images []string, plan bool)) {
 	m.cmdState = st
 	m.tts, m.stt = tts, stt
 	m.submitFn = submit
@@ -178,12 +178,13 @@ func (m *Model) startSubmit(v string) tea.Cmd {
 	m.syncPromptHeight()
 	fn := m.submitFn
 	imgs := append([]string{}, m.attachments...)
+	plan := m.cmdState != nil && m.cmdState.Plan
 	m.layout()
 	if fn == nil {
 		return nil
 	}
 	return func() tea.Msg {
-		fn(v, imgs)
+		fn(v, imgs, plan)
 		return nil
 	}
 }
