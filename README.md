@@ -30,6 +30,11 @@ self-healing ( incl. a *sleep-time consolidation* cycle) · self-improvement
 |---|---|---|---|
 | ![Compose welcome](docs/assets/gif-compose.png) | ![Run transcript with tools, code block and checker](docs/assets/gif-run.png) | ![Session panel: TODO + FILES](docs/assets/gif-session.png) | ![gif doctor checks](docs/assets/gif-doctor.png) |
 
+**MotionLaunch** (`launchvideo/`): make your own launch film for GIF (or any
+product) — browse prompt cards, fill a template's fields, preview on canvas,
+export WebM/PNG, or copy the generated agent prompt/SKILL.md. Run
+`launchvideo/index.html` or serve the folder (see docs/22).
+
 ---
 
 ## Read in this order
@@ -57,6 +62,7 @@ self-healing ( incl. a *sleep-time consolidation* cycle) · self-improvement
 | 19 | [docs/19-liquid-model-tests.md](docs/19-liquid-model-tests.md) | Live head-to-head: GIF vs OpenCode with Liquid LFM3-1.7B on demo-fixadd; `edit_file` adoption |
 | 20 | [docs/20-roadmap-improvements.md](docs/20-roadmap-improvements.md) | 0.7.0 hardening batch + prioritized roadmap (approvals UI, streaming, git checkpoints, full eval suite…) |
 | 21 | [docs/21-install-and-run.md](docs/21-install-and-run.md) | Install & run: release binary / `go install` / from source, first-run checklist, config env, updates |
+| 22 | [docs/22-motionlaunch.md](docs/22-motionlaunch.md) | MotionLaunch launch-video platform (modeled on motionvideo.xyz): gallery, templates, studio, skill/MCP — in `launchvideo/` |
 
 ## Repo layout (target — see 04-lld.md §2)
 
