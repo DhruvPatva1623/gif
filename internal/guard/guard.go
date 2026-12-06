@@ -105,11 +105,22 @@ func evalPathForWrite(abs string) string {
 	if e, err := filepath.EvalSymlinks(abs); err == nil {
 		return e
 	}
-	parent := filepath.Dir(abs)
-	if e, err := filepath.EvalSymlinks(parent); err == nil {
-		return filepath.Join(e, filepath.Base(abs))
+	// Walk up to the nearest existing ancestor (e.g. /var on macOS is a
+	// symlink to /private/var, and the target's parent may not exist yet),
+	// evaluate it, then re-join the remaining suffix.
+	dir := filepath.Dir(abs)
+	suffix := filepath.Base(abs)
+	for {
+		if e, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(e, suffix)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return abs
+		}
+		suffix = filepath.Join(filepath.Base(dir), suffix)
+		dir = parent
 	}
-	return abs
 }
 
 func argString(args json.RawMessage, keys ...string) string {

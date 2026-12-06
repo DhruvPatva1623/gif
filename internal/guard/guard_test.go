@@ -34,6 +34,25 @@ func TestSecretDenied(t *testing.T) {
 	}
 }
 
+func TestResolveThroughSymlinkedRoot(t *testing.T) {
+	// Root reached via a symlink (like macOS /var -> /private/var): files
+	// whose parent dirs do not exist yet must still resolve as inside.
+	real := t.TempDir()
+	linkParent := t.TempDir()
+	link := filepath.Join(linkParent, "ws")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("cannot create symlink here: %v", err)
+	}
+	p := Policy{Root: link}
+	if _, err := p.ResolveInWorkspace("sub/deep/newfile.go"); err != nil {
+		t.Fatalf("symlinked root + new subdir should be allowed: %v", err)
+	}
+	d, reason := p.Check("read_file", json.RawMessage(`{"path":"sub/deep/newfile.go"}`))
+	if d != Allow {
+		t.Fatalf("want allow through symlinked root, got %v (%s)", d, reason)
+	}
+}
+
 func TestSymlinkEscapeDenied(t *testing.T) {
 	ws := t.TempDir()
 	outside := t.TempDir()

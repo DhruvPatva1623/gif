@@ -138,6 +138,13 @@ func gitWorkTreeRoot(ws string) bool {
 	if err1 != nil || err2 != nil {
 		return false
 	}
+	// Compare symlink-resolved paths (/var -> /private/var on macOS).
+	if e, err := filepath.EvalSymlinks(top); err == nil {
+		top = e
+	}
+	if e, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = e
+	}
 	return filepath.Clean(top) == filepath.Clean(abs)
 }
 
