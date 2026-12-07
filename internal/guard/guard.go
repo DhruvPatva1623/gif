@@ -77,6 +77,10 @@ func secretToken(command string) (string, bool) {
 		return false
 	}) {
 		tok = strings.Trim(tok, "\"'`")
+		// Upload operands name files indirectly: curl --data-binary @.env,
+		// curl -F file=@id_rsa. Strip the '@' reference prefix before the
+		// basename check or the deny-list is trivially evaded.
+		tok = strings.TrimLeft(tok, "@")
 		if tok == "" {
 			continue
 		}

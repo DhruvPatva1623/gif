@@ -10,8 +10,13 @@ var secretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\bsk-[A-Za-z0-9_-]{8,}\b`),
 	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
 	regexp.MustCompile(`(?i)\bBearer\s+\S+`),
-	regexp.MustCompile(`(?i)(api[_-]?key|password|passwd|secret|token)\s*[:=]\s*\S+`),
 }
+
+// kvPattern matches credential-shaped assignments, including compound names
+// like AWS_SECRET_ACCESS_KEY where the keyword is not the last name segment
+// before '='. Group 1 (the name, separator and spacing) is preserved so the
+// output stays readable, e.g. "API_KEY=***redacted***".
+var kvPattern = regexp.MustCompile(`(?i)(\b\w*(?:api[_-]?key|passwd|password|secret|token)\w*\s*[:=]\s*)\S+`)
 
 // RedactString replaces credential-shaped values in s with ***redacted***.
 // It is deliberately conservative: false negatives are still possible for
@@ -21,5 +26,5 @@ func RedactString(s string) string {
 	for _, re := range secretPatterns {
 		s = re.ReplaceAllString(s, "***redacted***")
 	}
-	return s
+	return kvPattern.ReplaceAllString(s, "${1}***redacted***")
 }
